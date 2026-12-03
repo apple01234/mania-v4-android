@@ -1,0 +1,78 @@
+name: Build MANIA-V4 Android APK (C++20 NDK)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main, master ]
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Accept licenses & install NDK 26 + CMake
+        run: |
+          yes | sdkmanager --licenses >/dev/null 2>&1 || true
+          sdkmanager "ndk;26.3.11579264" "cmake;3.22.1" "platforms;android-34" "build-tools;34.0.0"
+
+      - name: Run C++20 Core Unit Tests
+        run: |
+          g++ -std=c++20 -O3 -Wall -Wextra \
+            native-android/core/mania_engine.cpp \
+            native-android/core/osu_parser.cpp \
+            native-android/core/engine_test.cpp \
+            -o /tmp/mania_core_test
+          /tmp/mania_core_test
+
+      - name: Set up Gradle 8.7
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.7"
+
+      - name: Build Debug & Release APKs
+        working-directory: native-android
+        run: gradle assembleDebug assembleRelease --no-daemon
+
+      - name: Sign Release APK for direct Android install
+        run: |
+          BUILD_TOOLS="$ANDROID_HOME/build-tools/34.0.0"
+          UNSIGNED="native-android/app/build/outputs/apk/release/app-release-unsigned.apk"
+          ALIGNED="/tmp/mania-v4-aligned.apk"
+          SIGNED="native-android/app/build/outputs/apk/release/MANIA-V4-4K-portrait-release.apk"
+
+          keytool -genkeypair -v \
+            -keystore /tmp/release.jks \
+            -storepass maniav4pass \
+            -keypass maniav4pass \
+            -alias maniav4 \
+            -keyalg RSA -keysize 2048 -validity 10000 \
+            -dname "CN=MANIA-V4, OU=Emulator, O=MANIA-V4, L=Seoul, C=KR"
+
+          "$BUILD_TOOLS/zipalign" -v -p 4 "$UNSIGNED" "$ALIGNED"
+          "$BUILD_TOOLS/apksigner" sign \
+            --ks /tmp/release.jks \
+            --ks-key-alias maniav4 \
+            --ks-pass pass:maniav4pass \
+            --key-pass pass:maniav4pass \
+            --out "$SIGNED" "$ALIGNED"
+          "$BUILD_TOOLS/apksigner" verify "$SIGNED"
+          ls -lh "$SIGNED"
+
+      - name: Upload Signed APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: MANIA-V4-4K-portrait-APK
+          path: |
+            native-android/app/build/outputs/apk/release/MANIA-V4-4K-portrait-release.apk
+            native-android/app/build/outputs/apk/debug/app-debug.apk
