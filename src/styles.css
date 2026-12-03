@@ -23,7 +23,7 @@
 @theme static {
   /* --- families ------------------------------------------------------------------ */
   --font-body: "Pretendard Variable", Pretendard, -apple-system, BlinkMacSystemFont, "Apple SD Gothic Neo", "Malgun Gothic", "Noto Sans KR", system-ui, sans-serif;
-  --font-display: var(--font-body);
+  --font-display: "Chakra Petch", var(--font-body);
   --font-mono: "JetBrains Mono", "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   --font-sans: var(--font-body);
 
@@ -299,4 +299,37 @@ a, button, [role="button"], summary { transition: color 0.18s, background-color 
   .owner-sheet { animation: owner-sheet-up 0.32s var(--ease-out-expo); }
   .owner-fade { animation: owner-fade-in 0.2s ease-out; }
   @media (min-width: 900px) { .owner-sheet { animation-name: owner-panel-in; } }
+}
+
+/* --- MANIA-V4 subculture arcade layer ------------------------------------------------ */
+:root {
+  --color-ring: #38bdf8;
+}
+
+@media (pointer: fine) {
+  html {
+    overscroll-behavior: none;
+  }
+}
+
+button, a {
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.mania-stage-bg {
+  background-color: #070912;
+  background-image:
+    radial-gradient(ellipse 68% 45% at 22% 14%, rgba(56, 189, 248, 0.11), transparent 70%),
+    radial-gradient(ellipse 52% 40% at 84% 88%, rgba(244, 63, 94, 0.09), transparent 72%),
+    linear-gradient(135deg, rgba(148, 163, 184, 0.03) 25%, transparent 25%, transparent 50%, rgba(148, 163, 184, 0.03) 50%, rgba(148, 163, 184, 0.03) 75%, transparent 75%);
+  background-size: 100% 100%, 100% 100%, 36px 36px;
+}
+
+.mania-chamfer {
+  clip-path: polygon(0 0, calc(100% - 12px) 0, 100% 12px, 100% 100%, 12px 100%, 0 calc(100% - 12px));
+}
+
+.mania-chamfer-sm {
+  clip-path: polygon(0 0, calc(100% - 8px) 0, 100% 8px, 100% 100%, 8px 100%, 0 calc(100% - 8px));
 }

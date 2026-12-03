@@ -30,7 +30,7 @@ HPDrainRate:7
 [HitObjects]
 64,192,1000,1,0,0:0:0:0:
 192,192,1500,1,0,0:0:0:0:
-320,192,2000,128,0,2600:0:0:0:0:
+320,192,2000,128,0,2600:0:0:0:
 448,192,3000,1,0,0:0:0:0:
 )";
 
@@ -44,17 +44,21 @@ HPDrainRate:7
     assert(parsed->notes[2].lane == 2 && parsed->notes[2].is_hold && parsed->notes[2].end_ms == 2600);
     assert(parsed->notes[3].lane == 3 && !parsed->notes[3].is_hold);
 
-    ManiaEngine engine(*parsed, true);
+    ManiaEngine engine(*parsed, true, false);
+    int hit_cb_count = 0;
+    engine.set_hit_callback([&](uint8_t, Judgment, bool) { ++hit_cb_count; });
 
     // Hit note 0 within MAX window (+8ms)
     assert(engine.press_lane(0, 1008.0f));
     assert(engine.stats().counts[static_cast<size_t>(Judgment::MAX)] == 1);
     assert(engine.stats().combo == 1);
+    assert(engine.stats().hit_error_count == 1);
 
     // Hit note 1 within 300 window (+30ms on OD 8 -> w300 = 40ms)
     assert(engine.press_lane(1, 1530.0f));
     assert(engine.stats().counts[static_cast<size_t>(Judgment::W300)] == 1);
     assert(engine.stats().combo == 2);
+    assert(engine.stats().hit_error_count == 2);
 
     // Hit LN head on lane 2 at exact time, release tail at +15ms (MAX)
     assert(engine.press_lane(2, 2000.0f));
@@ -67,12 +71,27 @@ HPDrainRate:7
     assert(engine.stats().counts[static_cast<size_t>(Judgment::MISS)] == 1);
     assert(engine.stats().combo == 0);
     assert(engine.stats().max_combo == 4);
+    assert(hit_cb_count == 5);
 
     // Advance to song end
     engine.update(static_cast<float>(parsed->duration_ms) + 10.0f, 0.016f);
     assert(engine.stats().finished);
 
-    std::cout << "C++20 ManiaEngine & OsuParser tests PASSED! Score="
+    // Verify all 3 built-in tracks + AUTO play achieves 1,000,000 score & 100% accuracy
+    for (uint8_t track = 0; track < 3; ++track) {
+        auto chart = ManiaEngine::create_builtin_chart(track);
+        assert(!chart.notes.empty());
+        ManiaEngine auto_eng(chart, true, true);
+        for (float t = 0.0f; t <= static_cast<float>(chart.duration_ms) + 20.0f; t += 4.0f) {
+            auto_eng.update(t, 0.004f);
+        }
+        assert(auto_eng.stats().finished);
+        assert(auto_eng.stats().score == 1000000);
+        assert(std::fabs(auto_eng.stats().accuracy - 100.0f) < 0.01f);
+        assert(auto_eng.stats().counts[static_cast<size_t>(Judgment::MISS)] == 0);
+    }
+
+    std::cout << "C++20 ManiaEngine v1.1 (3 tracks + AUTO + HitError + OsuParser) PASSED! Score="
               << engine.stats().score << " Acc=" << engine.stats().accuracy << "%\n";
     return 0;
 }
