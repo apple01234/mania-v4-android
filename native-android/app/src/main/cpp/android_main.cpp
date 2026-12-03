@@ -4,6 +4,7 @@
 #include <android_native_app_glue.h>
 #include <EGL/egl.h>
 #include <GLES3/gl3.h>
+#include <jni.h>
 #include <time.h>
 
 #include <algorithm>
@@ -14,10 +15,13 @@
 #include <cstdio>
 #include <cstring>
 #include <memory>
+#include <mutex>
+#include <string>
 #include <unordered_map>
 #include <vector>
 
 #include "mania_engine.hpp"
+#include "osu_parser.hpp"
 
 #define LOG_TAG "MANIA_V4"
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
@@ -37,7 +41,22 @@ inline float midi_to_freq(int midi) noexcept {
     return 440.0f * std::pow(2.0f, static_cast<float>(midi - 69) / 12.0f);
 }
 
-// --- Ultra-Low-Latency Stereo AAudio Synth + 8-Voice Polyphonic PCM Hitsound Engine ---
+// --- Thread-safe Import Mailbox (Java worker thread -> Native GL main thread) ---
+struct ImportedPcmData {
+    std::vector<float> stereo_samples; // interleaved L,R floats
+    int sample_rate = 48000;
+};
+
+struct PendingBeatmapImport {
+    bool ready = false;
+    std::vector<maniav4::Chart> charts;
+    std::shared_ptr<ImportedPcmData> audio;
+};
+
+std::mutex g_import_mutex;
+PendingBeatmapImport g_pending_import;
+
+// --- Ultra-Low-Latency Stereo AAudio Engine (Imported PCM + Procedural Synth + 8-Voice Hitsounds) ---
 struct HitTriggerMsg {
     uint8_t lane = 0;
     uint8_t is_release = 0;
@@ -54,11 +73,12 @@ struct ActiveHitVoice {
 struct ProAudioEngine {
     static constexpr size_t kQueueCap = 32; // power of 2
     static constexpr size_t kMaxVoices = 8;
+    static constexpr size_t kPcmSlotCount = 4;
 
     AAudioStream* stream = nullptr;
     float sample_rate = 48000.0f;
 
-    // Pre-rendered crisp hitsound PCM buffers (zero-allocation playback in audio thread)
+    // Pre-rendered crisp hitsound PCM buffers
     std::vector<float> hit_outer_pcm;
     std::vector<float> hit_inner_pcm;
     std::vector<float> hit_release_pcm;
@@ -68,6 +88,11 @@ struct ProAudioEngine {
     std::atomic<uint32_t> q_write{0};
     std::atomic<uint32_t> q_read{0};
     std::array<ActiveHitVoice, kMaxVoices> voices{};
+
+    // Lock-free rotating slots for imported decoded .osz/.osu audio (real MP3/OGG/WAV)
+    std::array<ImportedPcmData, kPcmSlotCount> pcm_slots{};
+    std::atomic<int> active_pcm_slot{-1}; // -1 = use procedural synth BGM
+    int next_pcm_slot = 0;
 
     // Song clock & procedural BGM parameters (audio-master clock)
     std::atomic<uint64_t> song_frames{0};
@@ -131,7 +156,6 @@ struct ProAudioEngine {
         while (r != w) {
             const HitTriggerMsg msg = self->queue[r & (kQueueCap - 1)];
             ++r;
-            // Pick an inactive voice or steal the oldest voice
             ActiveHitVoice* slot = &self->voices[0];
             size_t oldest_pos = 0;
             for (auto& v : self->voices) {
@@ -149,7 +173,6 @@ struct ProAudioEngine {
                 ? &self->hit_release_pcm
                 : (inner ? &self->hit_inner_pcm : &self->hit_outer_pcm);
             slot->pos = 0;
-            // Subtle stereo lane panning (-0.35 .. +0.35)
             const float pan = (static_cast<float>(msg.lane) - 1.5f) * 0.22f;
             slot->pan_l = 0.72f - pan * 0.35f;
             slot->pan_r = 0.72f + pan * 0.35f;
@@ -160,10 +183,10 @@ struct ProAudioEngine {
         const float sr = self->sample_rate;
         const float inv_sr = 1.0f / sr;
         const bool is_playing = self->playing.load(std::memory_order_relaxed);
+        const int pcm_slot = self->active_pcm_slot.load(std::memory_order_acquire);
         const float cur_bpm = self->bpm.load(std::memory_order_relaxed);
         const uint8_t seed = self->synth_seed.load(std::memory_order_relaxed);
 
-        // Scale & melody selection per track
         static constexpr std::array<int, 8> kScale1 = {60, 63, 65, 67, 70, 72, 75, 79};
         static constexpr std::array<int, 8> kScale2 = {62, 65, 67, 69, 72, 74, 77, 81};
         static constexpr std::array<int, 8> kScale3 = {57, 60, 62, 64, 67, 69, 72, 76};
@@ -179,94 +202,115 @@ struct ProAudioEngine {
         const float lead_in_sec = 1.8f;
         uint64_t f_cur = self->song_frames.load(std::memory_order_relaxed);
 
+        const ImportedPcmData* ext_pcm = nullptr;
+        size_t ext_frames = 0;
+        double ext_ratio = 1.0;
+        if (pcm_slot >= 0 && pcm_slot < static_cast<int>(kPcmSlotCount)) {
+            const auto& candidate = self->pcm_slots[static_cast<size_t>(pcm_slot)];
+            if (candidate.stereo_samples.size() >= 2 && candidate.sample_rate > 0) {
+                ext_pcm = &candidate;
+                ext_frames = candidate.stereo_samples.size() / 2;
+                ext_ratio = static_cast<double>(candidate.sample_rate) / static_cast<double>(sr);
+            }
+        }
+
         for (int32_t i = 0; i < num_frames; ++i) {
             float mix_l = 0.0f;
             float mix_r = 0.0f;
 
-            // 1. Procedural Stereo Synthwave BGM synced strictly to sample cursor
             if (is_playing) {
-                const float song_sec = static_cast<float>(f_cur) * inv_sr;
-                const float rel_sec = song_sec - lead_in_sec;
-                if (rel_sec >= 0.0f) {
-                    const float step_f = rel_sec / step_sec;
-                    const int step_idx = static_cast<int>(step_f);
-                    const float step_t = (step_f - static_cast<float>(step_idx)) * step_sec;
-                    const int in_bar = step_idx & 15;
-                    const int bar = step_idx >> 4;
-                    const int root_idx = kChords[bar & 3];
-
-                    // Kick on 0, 4, 8, 12 (+ 14 on seed 3)
-                    const int beat_step = in_bar & 3;
-                    const float beat_t = (static_cast<float>(beat_step) + (step_f - static_cast<float>(step_idx))) * step_sec;
-                    if (beat_t < 0.16f) {
-                        const float kfreq = 42.0f + 130.0f * std::exp(-beat_t * 36.0f);
-                        self->kick_phase += kTwoPi * kfreq * inv_sr;
-                        if (self->kick_phase > kTwoPi) self->kick_phase -= kTwoPi;
-                        const float kenv = std::exp(-beat_t * 24.0f);
-                        const float kick = std::sin(self->kick_phase) * kenv * 0.34f;
-                        mix_l += kick;
-                        mix_r += kick;
+                if (ext_pcm != nullptr) {
+                    // 1A. Real Imported Track Audio (linear interpolation resampling, zero A/V drift)
+                    const double src_pos = static_cast<double>(f_cur) * ext_ratio;
+                    const size_t idx0 = static_cast<size_t>(src_pos);
+                    if (idx0 + 1 < ext_frames) {
+                        const float frac = static_cast<float>(src_pos - static_cast<double>(idx0));
+                        const float l0 = ext_pcm->stereo_samples[idx0 * 2];
+                        const float r0 = ext_pcm->stereo_samples[idx0 * 2 + 1];
+                        const float l1 = ext_pcm->stereo_samples[(idx0 + 1) * 2];
+                        const float r1 = ext_pcm->stereo_samples[(idx0 + 1) * 2 + 1];
+                        mix_l += (l0 + (l1 - l0) * frac) * 0.78f;
+                        mix_r += (r0 + (r1 - r0) * frac) * 0.78f;
                     }
+                } else {
+                    // 1B. Procedural Stereo Synthwave BGM synced strictly to sample cursor
+                    const float song_sec = static_cast<float>(f_cur) * inv_sr;
+                    const float rel_sec = song_sec - lead_in_sec;
+                    if (rel_sec >= 0.0f) {
+                        const float step_f = rel_sec / step_sec;
+                        const int step_idx = static_cast<int>(step_f);
+                        const float step_t = (step_f - static_cast<float>(step_idx)) * step_sec;
+                        const int in_bar = step_idx & 15;
+                        const int bar = step_idx >> 4;
+                        const int root_idx = kChords[bar & 3];
 
-                    // Snare/Clap on steps 4 and 12
-                    if ((in_bar == 4 || in_bar == 12) && step_t < 0.095f) {
-                        const float senv = std::exp(-step_t * 38.0f);
-                        const float sn = self->next_noise() * senv * 0.16f;
-                        mix_l += sn;
-                        mix_r += sn;
+                        const int beat_step = in_bar & 3;
+                        const float beat_t = (static_cast<float>(beat_step) + (step_f - static_cast<float>(step_idx))) * step_sec;
+                        if (beat_t < 0.16f) {
+                            const float kfreq = 42.0f + 130.0f * std::exp(-beat_t * 36.0f);
+                            self->kick_phase += kTwoPi * kfreq * inv_sr;
+                            if (self->kick_phase > kTwoPi) self->kick_phase -= kTwoPi;
+                            const float kenv = std::exp(-beat_t * 24.0f);
+                            const float kick = std::sin(self->kick_phase) * kenv * 0.34f;
+                            mix_l += kick;
+                            mix_r += kick;
+                        }
+
+                        if ((in_bar == 4 || in_bar == 12) && step_t < 0.095f) {
+                            const float senv = std::exp(-step_t * 38.0f);
+                            const float sn = self->next_noise() * senv * 0.16f;
+                            mix_l += sn;
+                            mix_r += sn;
+                        }
+
+                        if ((in_bar & 1) == 1 && step_t < 0.032f) {
+                            const float henv = std::exp(-step_t * 110.0f);
+                            const float hh = self->next_noise() * henv * 0.055f;
+                            mix_l += hh * 0.9f;
+                            mix_r += hh * 1.1f;
+                        }
+
+                        const float bass_t = ((in_bar & 1) * step_sec) + step_t;
+                        const float bass_freq = midi_to_freq(scale[root_idx % 8] - 24);
+                        self->bass_phase += bass_freq * inv_sr;
+                        if (self->bass_phase >= 1.0f) self->bass_phase -= 1.0f;
+                        const float raw_saw = 2.0f * self->bass_phase - 1.0f;
+                        const float cutoff = 0.06f + 0.24f * std::exp(-bass_t * 14.0f);
+                        self->bass_lp += cutoff * (raw_saw - self->bass_lp);
+                        const float bass = self->bass_lp * std::exp(-bass_t * 4.5f) * 0.22f;
+                        mix_l += bass;
+                        mix_r += bass;
+
+                        const int arp_slot = (in_bar >> 1) & 7;
+                        const int note_idx = (pat[arp_slot] + (bar & 3)) & 7;
+                        const float lead_f = midi_to_freq(scale[note_idx] + ((bar & 4) ? 12 : 0));
+                        self->lead_phase_a += (lead_f * 0.996f) * inv_sr;
+                        self->lead_phase_b += (lead_f * 1.004f) * inv_sr;
+                        if (self->lead_phase_a >= 1.0f) self->lead_phase_a -= 1.0f;
+                        if (self->lead_phase_b >= 1.0f) self->lead_phase_b -= 1.0f;
+                        const float lenv = std::exp(-bass_t * 7.5f) * 0.105f;
+                        const float saw_a = (seed == 3)
+                            ? (2.0f * self->lead_phase_a - 1.0f)
+                            : std::sin(self->lead_phase_a * kTwoPi);
+                        const float saw_b = (seed == 3)
+                            ? (2.0f * self->lead_phase_b - 1.0f)
+                            : std::sin(self->lead_phase_b * kTwoPi);
+                        mix_l += saw_a * lenv;
+                        mix_r += saw_b * lenv;
+
+                        const float f0 = midi_to_freq(scale[root_idx & 7] - 12);
+                        const float f1 = midi_to_freq(scale[(root_idx + 2) & 7] - 12);
+                        const float f2 = midi_to_freq(scale[(root_idx + 4) & 7] - 12);
+                        self->pad_phase_0 += kTwoPi * f0 * inv_sr;
+                        self->pad_phase_1 += kTwoPi * f1 * inv_sr;
+                        self->pad_phase_2 += kTwoPi * f2 * inv_sr;
+                        if (self->pad_phase_0 > kTwoPi) self->pad_phase_0 -= kTwoPi;
+                        if (self->pad_phase_1 > kTwoPi) self->pad_phase_1 -= kTwoPi;
+                        if (self->pad_phase_2 > kTwoPi) self->pad_phase_2 -= kTwoPi;
+                        const float pad = (std::sin(self->pad_phase_0) + std::sin(self->pad_phase_1) + std::sin(self->pad_phase_2)) * 0.032f;
+                        mix_l += pad;
+                        mix_r += pad;
                     }
-
-                    // Hi-hat on odd 16th steps
-                    if ((in_bar & 1) == 1 && step_t < 0.032f) {
-                        const float henv = std::exp(-step_t * 110.0f);
-                        const float hh = self->next_noise() * henv * 0.055f;
-                        mix_l += hh * 0.9f;
-                        mix_r += hh * 1.1f;
-                    }
-
-                    // Filtered Sawtooth Bass on 8th notes
-                    const float bass_t = ((in_bar & 1) * step_sec) + step_t;
-                    const float bass_freq = midi_to_freq(scale[root_idx % 8] - 24);
-                    self->bass_phase += bass_freq * inv_sr;
-                    if (self->bass_phase >= 1.0f) self->bass_phase -= 1.0f;
-                    const float raw_saw = 2.0f * self->bass_phase - 1.0f;
-                    const float cutoff = 0.06f + 0.24f * std::exp(-bass_t * 14.0f);
-                    self->bass_lp += cutoff * (raw_saw - self->bass_lp);
-                    const float bass = self->bass_lp * std::exp(-bass_t * 4.5f) * 0.22f;
-                    mix_l += bass;
-                    mix_r += bass;
-
-                    // Stereo Detuned Supersaw Lead Arpeggio
-                    const int arp_slot = (in_bar >> 1) & 7;
-                    const int note_idx = (pat[arp_slot] + (bar & 3)) & 7;
-                    const float lead_f = midi_to_freq(scale[note_idx] + ((bar & 4) ? 12 : 0));
-                    self->lead_phase_a += (lead_f * 0.996f) * inv_sr;
-                    self->lead_phase_b += (lead_f * 1.004f) * inv_sr;
-                    if (self->lead_phase_a >= 1.0f) self->lead_phase_a -= 1.0f;
-                    if (self->lead_phase_b >= 1.0f) self->lead_phase_b -= 1.0f;
-                    const float lenv = std::exp(-bass_t * 7.5f) * 0.105f;
-                    const float saw_a = (seed == 3)
-                        ? (2.0f * self->lead_phase_a - 1.0f)
-                        : std::sin(self->lead_phase_a * kTwoPi);
-                    const float saw_b = (seed == 3)
-                        ? (2.0f * self->lead_phase_b - 1.0f)
-                        : std::sin(self->lead_phase_b * kTwoPi);
-                    mix_l += saw_a * lenv;
-                    mix_r += saw_b * lenv;
-
-                    // Warm Subculture Chord Pad
-                    const float f0 = midi_to_freq(scale[root_idx & 7] - 12);
-                    const float f1 = midi_to_freq(scale[(root_idx + 2) & 7] - 12);
-                    const float f2 = midi_to_freq(scale[(root_idx + 4) & 7] - 12);
-                    self->pad_phase_0 += kTwoPi * f0 * inv_sr;
-                    self->pad_phase_1 += kTwoPi * f1 * inv_sr;
-                    self->pad_phase_2 += kTwoPi * f2 * inv_sr;
-                    if (self->pad_phase_0 > kTwoPi) self->pad_phase_0 -= kTwoPi;
-                    if (self->pad_phase_1 > kTwoPi) self->pad_phase_1 -= kTwoPi;
-                    if (self->pad_phase_2 > kTwoPi) self->pad_phase_2 -= kTwoPi;
-                    const float pad = (std::sin(self->pad_phase_0) + std::sin(self->pad_phase_1) + std::sin(self->pad_phase_2)) * 0.032f;
-                    mix_l += pad;
-                    mix_r += pad;
                 }
                 ++f_cur;
             }
@@ -283,7 +327,6 @@ struct ProAudioEngine {
                 }
             }
 
-            // Soft limiter so dense chords + BGM never harshly clip
             out[i * 2] = std::tanh(mix_l * 1.15f);
             out[i * 2 + 1] = std::tanh(mix_r * 1.15f);
         }
@@ -320,7 +363,15 @@ struct ProAudioEngine {
         AAudioStreamBuilder_delete(builder);
     }
 
-    void reset_track(float track_bpm, uint8_t seed) noexcept {
+    int load_imported_pcm(const ImportedPcmData& data) {
+        const int slot = next_pcm_slot;
+        next_pcm_slot = (next_pcm_slot + 1) % static_cast<int>(kPcmSlotCount);
+        pcm_slots[static_cast<size_t>(slot)] = data;
+        return slot;
+    }
+
+    void reset_track(float track_bpm, uint8_t seed, int pcm_slot) noexcept {
+        active_pcm_slot.store(pcm_slot, std::memory_order_release);
         bpm.store(track_bpm, std::memory_order_relaxed);
         synth_seed.store(seed, std::memory_order_relaxed);
         song_frames.store(0, std::memory_order_release);
@@ -356,7 +407,7 @@ struct ProAudioEngine {
     }
 };
 
-// --- OpenGL ES 3.0 Dual-Pass Batched Renderer (Alpha + Additive Bloom) ---
+// --- OpenGL ES 3.0 Dual-Pass Batched Renderer (Alpha + Additive Bloom + Circle/Bar Notes) ---
 struct Vertex2D {
     float x, y;
     float r, g, b, a;
@@ -376,6 +427,12 @@ struct HitParticle {
     float max_life = 0.35f;
     float size = 10.0f;
     ColorRGBA col{0.22f, 0.74f, 0.97f, 1.0f};
+};
+
+struct PlaylistEntry {
+    maniav4::Chart chart;
+    bool is_imported = false;
+    int pcm_slot = -1;
 };
 
 constexpr const char* kVertShader = R"(#version 300 es
@@ -401,16 +458,16 @@ void main() {
 const uint8_t* glyph_rows(char c) noexcept {
     static constexpr uint8_t kBlank[7] = {0, 0, 0, 0, 0, 0, 0};
     static constexpr uint8_t kDigits[10][7] = {
-        {0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E}, // 0
-        {0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E}, // 1
-        {0x0E, 0x11, 0x01, 0x06, 0x08, 0x10, 0x1F}, // 2
-        {0x1F, 0x02, 0x04, 0x06, 0x01, 0x11, 0x0E}, // 3
-        {0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02}, // 4
-        {0x1F, 0x10, 0x1E, 0x01, 0x01, 0x11, 0x0E}, // 5
-        {0x06, 0x08, 0x10, 0x1E, 0x11, 0x11, 0x0E}, // 6
-        {0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08}, // 7
-        {0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E}, // 8
-        {0x0E, 0x11, 0x11, 0x0F, 0x01, 0x02, 0x0C}, // 9
+        {0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E},
+        {0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E},
+        {0x0E, 0x11, 0x01, 0x06, 0x08, 0x10, 0x1F},
+        {0x1F, 0x02, 0x04, 0x06, 0x01, 0x11, 0x0E},
+        {0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02},
+        {0x1F, 0x10, 0x1E, 0x01, 0x01, 0x11, 0x0E},
+        {0x06, 0x08, 0x10, 0x1E, 0x11, 0x11, 0x0E},
+        {0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08},
+        {0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E},
+        {0x0E, 0x11, 0x11, 0x0F, 0x01, 0x02, 0x0C},
     };
     if (c >= '0' && c <= '9') return kDigits[c - '0'];
 
@@ -459,12 +516,12 @@ const uint8_t* glyph_rows(char c) noexcept {
 
 ColorRGBA judgment_color(maniav4::Judgment j) noexcept {
     switch (j) {
-        case maniav4::Judgment::MAX:  return {0.992f, 0.878f, 0.278f, 1.0f}; // Gold
-        case maniav4::Judgment::W300: return {0.220f, 0.741f, 0.973f, 1.0f}; // Cyan
-        case maniav4::Judgment::W200: return {0.204f, 0.827f, 0.600f, 1.0f}; // Emerald
-        case maniav4::Judgment::W100: return {0.753f, 0.518f, 0.988f, 1.0f}; // Violet
-        case maniav4::Judgment::W50:  return {0.984f, 0.573f, 0.235f, 1.0f}; // Orange
-        case maniav4::Judgment::MISS: return {0.957f, 0.247f, 0.369f, 1.0f}; // Rose
+        case maniav4::Judgment::MAX:  return {0.992f, 0.878f, 0.278f, 1.0f};
+        case maniav4::Judgment::W300: return {0.220f, 0.741f, 0.973f, 1.0f};
+        case maniav4::Judgment::W200: return {0.204f, 0.827f, 0.600f, 1.0f};
+        case maniav4::Judgment::W100: return {0.753f, 0.518f, 0.988f, 1.0f};
+        case maniav4::Judgment::W50:  return {0.984f, 0.573f, 0.235f, 1.0f};
+        case maniav4::Judgment::MISS: return {0.957f, 0.247f, 0.369f, 1.0f};
     }
     return {1.0f, 1.0f, 1.0f, 1.0f};
 }
@@ -484,6 +541,7 @@ const char* judgment_label(maniav4::Judgment j) noexcept {
 struct NativeAppState {
     static constexpr size_t kMaxParticles = 160;
 
+    android_app* app = nullptr;
     EGLDisplay display = EGL_NO_DISPLAY;
     EGLSurface surface = EGL_NO_SURFACE;
     EGLContext context = EGL_NO_CONTEXT;
@@ -492,6 +550,8 @@ struct NativeAppState {
     int width = 1080;
     int height = 1920;
 
+    std::vector<PlaylistEntry> playlist;
+    size_t current_track = 0;
     std::unique_ptr<maniav4::ManiaEngine> engine;
     ProAudioEngine audio;
     std::unordered_map<int32_t, uint8_t> pointer_lanes;
@@ -503,10 +563,21 @@ struct NativeAppState {
 
     int64_t fallback_start_ns = 0;
     int64_t last_frame_ns = 0;
-    uint8_t current_track = 0;
     int scroll_speed = 23;
+    bool circle_notes = true; // Circle notes enabled by default (toggleable CIR / BAR)
     bool auto_play = false;
     bool running = false;
+
+    void init_builtin_playlist() {
+        if (!playlist.empty()) return;
+        for (uint8_t i = 0; i < 3; ++i) {
+            playlist.push_back(PlaylistEntry{
+                maniav4::ManiaEngine::create_builtin_chart(i),
+                false,
+                -1
+            });
+        }
+    }
 
     inline float prand01() noexcept {
         particle_rng = particle_rng * 1664525u + 1013904223u;
@@ -524,7 +595,6 @@ struct NativeAppState {
         display = eglGetDisplay(EGL_DEFAULT_DISPLAY);
         eglInitialize(display, nullptr, nullptr);
 
-        // Prefer 4x MSAA for razor-sharp diamonds, judgment glyphs and bevels
         const EGLint msaa_attribs[] = {
             EGL_RENDERABLE_TYPE, EGL_OPENGL_ES3_BIT,
             EGL_SURFACE_TYPE, EGL_WINDOW_BIT,
@@ -569,8 +639,8 @@ struct NativeAppState {
 
         glGenBuffers(1, &vbo);
         glEnable(GL_BLEND);
-        batch_alpha.reserve(16384);
-        batch_add.reserve(8192);
+        batch_alpha.reserve(32768);
+        batch_add.reserve(16384);
         return true;
     }
 
@@ -588,16 +658,80 @@ struct NativeAppState {
         context = EGL_NO_CONTEXT;
     }
 
-    void load_track(uint8_t track_idx) {
-        current_track = track_idx % 3;
+    void open_file_picker_jni() {
+        if (!app || !app->activity || !app->activity->vm) return;
+        JavaVM* vm = app->activity->vm;
+        JNIEnv* env = nullptr;
+        bool attached = false;
+        const jint get_res = vm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_6);
+        if (get_res == JNI_EDETACHED) {
+            if (vm->AttachCurrentThread(&env, nullptr) != JNI_OK || !env) return;
+            attached = true;
+        } else if (get_res != JNI_OK || !env) {
+            return;
+        }
+
+        jobject act = app->activity->clazz;
+        jclass cls = env->GetObjectClass(act);
+        if (cls) {
+            jmethodID mid = env->GetMethodID(cls, "openBeatmapPicker", "()V");
+            if (mid) {
+                env->CallVoidMethod(act, mid);
+            }
+            env->DeleteLocalRef(cls);
+        }
+
+        if (attached) {
+            vm->DetachCurrentThread();
+        }
+    }
+
+    void check_pending_import() {
+        PendingBeatmapImport incoming;
+        {
+            std::lock_guard<std::mutex> lock(g_import_mutex);
+            if (!g_pending_import.ready) return;
+            incoming.charts = std::move(g_pending_import.charts);
+            incoming.audio = std::move(g_pending_import.audio);
+            incoming.ready = true;
+            g_pending_import.ready = false;
+        }
+
+        if (incoming.charts.empty()) return;
+
+        int slot = -1;
+        if (incoming.audio && !incoming.audio->stereo_samples.empty()) {
+            slot = audio.load_imported_pcm(*incoming.audio);
+        }
+
+        // Insert imported charts at front of playlist
+        std::vector<PlaylistEntry> new_list;
+        new_list.reserve(incoming.charts.size() + playlist.size());
+        for (auto& ch : incoming.charts) {
+            new_list.push_back(PlaylistEntry{std::move(ch), true, slot});
+        }
+        // Keep the 3 built-in tracks at the end
+        for (auto& old_e : playlist) {
+            if (!old_e.is_imported) {
+                new_list.push_back(std::move(old_e));
+            }
+        }
+        playlist = std::move(new_list);
+        load_track(0);
+        LOGI("Loaded %zu imported charts (pcm_slot=%d)", incoming.charts.size(), slot);
+    }
+
+    void load_track(size_t track_idx) {
+        init_builtin_playlist();
+        current_track = track_idx % playlist.size();
         pointer_lanes.clear();
         for (auto& p : particles) p.active = false;
 
-        auto chart = maniav4::ManiaEngine::create_builtin_chart(current_track);
-        const float track_bpm = chart.bpm;
-        const uint8_t seed = chart.synth_seed;
+        const auto& entry = playlist[current_track];
+        const float track_bpm = entry.chart.bpm;
+        const uint8_t seed = entry.chart.synth_seed;
 
-        engine = std::make_unique<maniav4::ManiaEngine>(std::move(chart), true, auto_play);
+        engine = std::make_unique<maniav4::ManiaEngine>(entry.chart, true, auto_play);
         engine->set_hit_callback([this](uint8_t lane, maniav4::Judgment j, bool is_release) {
             if (j != maniav4::Judgment::MISS) {
                 audio.trigger_hitsound(lane, is_release);
@@ -607,7 +741,7 @@ struct NativeAppState {
 
         fallback_start_ns = monotonic_now_ns();
         last_frame_ns = fallback_start_ns;
-        audio.reset_track(track_bpm, seed);
+        audio.reset_track(track_bpm, seed, entry.pcm_slot);
     }
 
     float song_time_ms() const noexcept {
@@ -683,6 +817,51 @@ struct NativeAppState {
         push_quad(dst, x, y, w, h, c, c);
     }
 
+    void push_circle(std::vector<Vertex2D>& dst, float cx, float cy, float radius,
+                     ColorRGBA center_c, ColorRGBA edge_c, int segs = 24) {
+        const float ncx = to_ndc_x(cx);
+        const float ncy = to_ndc_y(cy);
+        float prev_x = to_ndc_x(cx + radius);
+        float prev_y = ncy;
+        for (int i = 1; i <= segs; ++i) {
+            const float a = (kTwoPi * static_cast<float>(i)) / static_cast<float>(segs);
+            const float nx = to_ndc_x(cx + std::cos(a) * radius);
+            const float ny = to_ndc_y(cy + std::sin(a) * radius);
+            dst.push_back({ncx, ncy, center_c.r, center_c.g, center_c.b, center_c.a});
+            dst.push_back({prev_x, prev_y, edge_c.r, edge_c.g, edge_c.b, edge_c.a});
+            dst.push_back({nx, ny, edge_c.r, edge_c.g, edge_c.b, edge_c.a});
+            prev_x = nx;
+            prev_y = ny;
+        }
+    }
+
+    void push_ring(std::vector<Vertex2D>& dst, float cx, float cy, float inner_r, float outer_r,
+                   ColorRGBA c, int segs = 24) {
+        float prev_ix = to_ndc_x(cx + inner_r);
+        float prev_iy = to_ndc_y(cy);
+        float prev_ox = to_ndc_x(cx + outer_r);
+        float prev_oy = prev_iy;
+        for (int i = 1; i <= segs; ++i) {
+            const float a = (kTwoPi * static_cast<float>(i)) / static_cast<float>(segs);
+            const float ca = std::cos(a);
+            const float sa = std::sin(a);
+            const float nix = to_ndc_x(cx + ca * inner_r);
+            const float niy = to_ndc_y(cy + sa * inner_r);
+            const float nox = to_ndc_x(cx + ca * outer_r);
+            const float noy = to_ndc_y(cy + sa * outer_r);
+            dst.push_back({prev_ix, prev_iy, c.r, c.g, c.b, c.a});
+            dst.push_back({prev_ox, prev_oy, c.r, c.g, c.b, c.a});
+            dst.push_back({nox, noy, c.r, c.g, c.b, c.a});
+            dst.push_back({prev_ix, prev_iy, c.r, c.g, c.b, c.a});
+            dst.push_back({nox, noy, c.r, c.g, c.b, c.a});
+            dst.push_back({nix, niy, c.r, c.g, c.b, c.a});
+            prev_ix = nix;
+            prev_iy = niy;
+            prev_ox = nox;
+            prev_oy = noy;
+        }
+    }
+
     void push_diamond(std::vector<Vertex2D>& dst, float cx, float cy, float rx, float ry, ColorRGBA c) {
         const float nx = to_ndc_x(cx);
         const float ny = to_ndc_y(cy);
@@ -749,7 +928,11 @@ struct NativeAppState {
     }
 
     void render_frame() {
-        if (display == EGL_NO_DISPLAY || !engine) return;
+        if (display == EGL_NO_DISPLAY) return;
+
+        // Check if Java file picker finished importing a .osu / .osz beatmap
+        check_pending_import();
+        if (!engine) return;
 
         const int64_t now_ns = monotonic_now_ns();
         const float dt = std::clamp(static_cast<float>(now_ns - last_frame_ns) * 1e-9f, 0.001f, 0.05f);
@@ -758,7 +941,6 @@ struct NativeAppState {
         const float song_ms = song_time_ms();
         engine->update(song_ms, dt);
 
-        // Update hit burst particles
         const float gravity = static_cast<float>(height) * 0.65f;
         for (auto& p : particles) {
             if (!p.active) continue;
@@ -772,7 +954,6 @@ struct NativeAppState {
             p.vy += gravity * dt;
         }
 
-        // Seamless loop to next track on finish
         if (engine->stats().finished) {
             load_track(current_track);
             return;
@@ -791,8 +972,10 @@ struct NativeAppState {
         const float hit_y = fh * 0.82f;
         const float px_per_ms = (static_cast<float>(scroll_speed) / 22.0f) * (fh / 580.0f);
         const float note_h = std::clamp(fh * 0.029f, 26.0f, 52.0f);
+        const float pad_x = lane_w * 0.075f;
+        const float note_w = lane_w - pad_x * 2.0f;
+        const float circle_r = std::min(note_w * 0.44f, fh * 0.033f);
 
-        // BPM-reactive pulse
         const float beat_ms = 60000.0f / std::max(40.0f, engine->chart().bpm);
         const float beat_phase = (song_ms > 0.0f) ? std::fmod(song_ms, beat_ms) / beat_ms : 0.0f;
         const float beat_pulse = std::pow(1.0f - beat_phase, 3.0f);
@@ -802,16 +985,16 @@ struct NativeAppState {
                   {0.024f, 0.035f, 0.078f, 1.0f},
                   {0.067f, 0.102f, 0.220f, 1.0f});
 
-        // BPM-reactive ambient glow around judgment line (additive)
         if (beat_pulse > 0.02f) {
             push_quad(batch_add, 0.0f, hit_y - fh * 0.22f, fw, fh * 0.22f,
                       {0.220f, 0.741f, 0.973f, 0.0f},
                       {0.220f, 0.741f, 0.973f, 0.14f * beat_pulse});
         }
 
-        // 2. Lane Columns, Gradient Key Beams & Dividers
+        // 2. Lane Columns, Gradient Key Beams, Dividers & Receptors
         for (int lane = 0; lane < 4; ++lane) {
             const float lx = static_cast<float>(lane) * lane_w;
+            const float cx = lx + lane_w * 0.5f;
             const bool inner = (lane == 1 || lane == 2);
             const ColorRGBA accent = inner
                 ? ColorRGBA{0.984f, 0.443f, 0.522f, 1.0f}
@@ -836,25 +1019,43 @@ struct NativeAppState {
                           {accent.r, accent.g, accent.b, inten});
             }
 
-            // Touch receptor pad
+            // Bottom touch pad
             push_rect(batch_alpha, lx + 3.0f, hit_y + 8.0f, lane_w - 6.0f, fh - hit_y - 12.0f,
                       st.pressed ? ColorRGBA{accent.r, accent.g, accent.b, 0.36f}
                                  : ColorRGBA{0.051f, 0.071f, 0.141f, 0.92f});
-            // Top lit receptor accent bar
             push_rect(batch_alpha, lx + 6.0f, hit_y + 10.0f, lane_w - 12.0f, 6.0f,
                       st.pressed ? ColorRGBA{1.0f, 1.0f, 1.0f, 0.96f}
                                  : ColorRGBA{accent.r, accent.g, accent.b, 0.62f});
 
-            // Expanding hit shockwave diamond at judgment line
-            if (st.flash_alpha > 0.05f) {
-                const float r = (1.0f - st.flash_alpha) * lane_w * 0.48f + lane_w * 0.16f;
-                push_diamond(batch_add, lx + lane_w * 0.5f, hit_y, r * 1.1f, r * 0.36f,
-                             {accent.r, accent.g, accent.b, st.flash_alpha * 0.55f});
+            // Circle-note receptor ring right on the judgment line
+            if (circle_notes) {
+                push_circle(batch_alpha, cx, hit_y, circle_r,
+                            st.pressed ? ColorRGBA{accent.r, accent.g, accent.b, 0.38f}
+                                       : ColorRGBA{0.027f, 0.039f, 0.086f, 0.72f},
+                            st.pressed ? ColorRGBA{accent.r, accent.g, accent.b, 0.30f}
+                                       : ColorRGBA{0.027f, 0.039f, 0.086f, 0.72f},
+                            24);
+                push_ring(batch_alpha, cx, hit_y, circle_r - 5.5f, circle_r,
+                          st.pressed ? ColorRGBA{1.0f, 1.0f, 1.0f, 0.96f}
+                                     : ColorRGBA{accent.r, accent.g, accent.b, 0.85f},
+                          24);
             }
 
-            // Lane key number on receptor
+            // Expanding hit shockwave at judgment line
+            if (st.flash_alpha > 0.05f) {
+                if (circle_notes) {
+                    const float rr = circle_r + (1.0f - st.flash_alpha) * lane_w * 0.28f;
+                    push_ring(batch_add, cx, hit_y, rr - 5.0f, rr,
+                              {accent.r, accent.g, accent.b, st.flash_alpha * 0.75f}, 24);
+                } else {
+                    const float r = (1.0f - st.flash_alpha) * lane_w * 0.48f + lane_w * 0.16f;
+                    push_diamond(batch_add, cx, hit_y, r * 1.1f, r * 0.36f,
+                                 {accent.r, accent.g, accent.b, st.flash_alpha * 0.55f});
+                }
+            }
+
             char key_lbl[2] = {static_cast<char>('1' + lane), '\0'};
-            push_text(batch_alpha, key_lbl, lx + lane_w * 0.5f, hit_y + (fh - hit_y) * 0.52f,
+            push_text(batch_alpha, key_lbl, cx, hit_y + (fh - hit_y) * 0.56f,
                       fw * 0.0085f,
                       st.pressed ? ColorRGBA{1.0f, 1.0f, 1.0f, 1.0f}
                                  : ColorRGBA{0.58f, 0.64f, 0.72f, 0.72f},
@@ -867,20 +1068,18 @@ struct NativeAppState {
         const float first_m = std::max(0.0f, std::floor((song_ms - 300.0f) / measure_ms)) * measure_ms;
         for (float t = first_m; t < song_ms + visible_ms; t += measure_ms) {
             const float y = hit_y - (t - song_ms) * px_per_ms;
-            if (y >= fh * 0.09f && y <= hit_y) {
+            if (y >= fh * 0.095f && y <= hit_y) {
                 push_rect(batch_alpha, 0.0f, y - 1.0f, fw, 2.0f, {0.58f, 0.64f, 0.72f, 0.16f});
             }
         }
 
-        // 4. Luminous Judgment Line (additive bloom + crisp gold bar)
+        // 4. Luminous Judgment Line
         push_rect(batch_add, 0.0f, hit_y - 12.0f, fw, 24.0f,
-                  {0.992f, 0.878f, 0.278f, 0.20f + 0.16f * beat_pulse});
-        push_rect(batch_alpha, 0.0f, hit_y - 3.5f, fw, 7.0f,
-                  {0.992f, 0.878f, 0.278f, 0.96f});
+                  {0.992f, 0.878f, 0.278f, 0.18f + 0.14f * beat_pulse});
+        push_rect(batch_alpha, 0.0f, hit_y - 3.0f, fw, 6.0f,
+                  {0.992f, 0.878f, 0.278f, circle_notes ? 0.65f : 0.96f});
 
-        // 5. 3-Layer Glossy Notes & Hold Bodies (O(visible) starting at first_active_index)
-        const float pad_x = lane_w * 0.075f;
-        const float note_w = lane_w - pad_x * 2.0f;
+        // 5. Render Notes (Circle or Bar Skin) & Hold Bodies
         const auto& notes = engine->chart().notes;
         const float future_cutoff = song_ms + visible_ms + 220.0f;
 
@@ -896,7 +1095,7 @@ struct NativeAppState {
                 : static_cast<float>(n.time_ms);
             const float head_y = hit_y - (head_t - song_ms) * px_per_ms;
             const float tail_y = hit_y - (static_cast<float>(n.end_ms) - song_ms) * px_per_ms;
-            if (std::max(head_y, tail_y) < -60.0f || std::min(head_y, tail_y) > fh + 60.0f) continue;
+            if (std::max(head_y, tail_y) < -70.0f || std::min(head_y, tail_y) > fh + 70.0f) continue;
 
             const bool inner = (n.lane == 1 || n.lane == 2);
             const ColorRGBA col = inner
@@ -904,29 +1103,61 @@ struct NativeAppState {
                 : ColorRGBA{0.220f, 0.741f, 0.973f, 1.0f};
             const float alpha = (n.state == maniav4::NoteState::Missed) ? 0.28f : 1.0f;
             const float x = static_cast<float>(n.lane) * lane_w + pad_x;
+            const float cx = static_cast<float>(n.lane) * lane_w + lane_w * 0.5f;
 
             if (n.is_hold) {
                 const float top = std::min(head_y, tail_y);
                 const float bh = std::abs(head_y - tail_y);
-                push_rect(batch_alpha, x + note_w * 0.13f, top, note_w * 0.74f, bh,
-                          {col.r, col.g, col.b, 0.34f * alpha});
-                // Luminous animated core beam
-                push_rect(batch_add, x + note_w * 0.43f, top, note_w * 0.14f, bh,
-                          {col.r, col.g, col.b, (0.55f + 0.25f * beat_pulse) * alpha});
-                // Tail cap
-                push_rect(batch_alpha, x + note_w * 0.08f, tail_y - 6.0f, note_w * 0.84f, 12.0f,
-                          {col.r, col.g, col.b, 0.92f * alpha});
+                if (circle_notes) {
+                    const float bw = circle_r * 1.18f;
+                    push_rect(batch_alpha, cx - bw * 0.5f, top, bw, bh,
+                              {col.r, col.g, col.b, 0.34f * alpha});
+                    push_rect(batch_add, cx - bw * 0.16f, top, bw * 0.32f, bh,
+                              {col.r, col.g, col.b, (0.55f + 0.25f * beat_pulse) * alpha});
+                    // Circular tail cap
+                    push_circle(batch_alpha, cx, tail_y, circle_r * 0.62f,
+                                {col.r, col.g, col.b, 0.95f * alpha},
+                                {col.r, col.g, col.b, 0.90f * alpha}, 18);
+                    push_ring(batch_alpha, cx, tail_y, circle_r * 0.50f, circle_r * 0.64f,
+                              {1.0f, 1.0f, 1.0f, 0.80f * alpha}, 18);
+                } else {
+                    push_rect(batch_alpha, x + note_w * 0.13f, top, note_w * 0.74f, bh,
+                              {col.r, col.g, col.b, 0.34f * alpha});
+                    push_rect(batch_add, x + note_w * 0.43f, top, note_w * 0.14f, bh,
+                              {col.r, col.g, col.b, (0.55f + 0.25f * beat_pulse) * alpha});
+                    push_rect(batch_alpha, x + note_w * 0.08f, tail_y - 6.0f, note_w * 0.84f, 12.0f,
+                              {col.r, col.g, col.b, 0.92f * alpha});
+                }
             }
 
-            // Outer additive glow halo
-            push_rect(batch_add, x - 5.0f, head_y - note_h * 0.5f - 5.0f, note_w + 10.0f, note_h + 10.0f,
-                      {col.r, col.g, col.b, 0.28f * alpha});
-            // Main note body
-            push_rect(batch_alpha, x, head_y - note_h * 0.5f, note_w, note_h,
-                      {col.r, col.g, col.b, alpha});
-            // Specular white highlight bar
-            push_rect(batch_alpha, x + 8.0f, head_y - note_h * 0.5f + 5.0f, note_w - 16.0f, note_h * 0.22f,
-                      {1.0f, 1.0f, 1.0f, 0.68f * alpha});
+            if (circle_notes) {
+                // Outer additive neon bloom circle
+                push_circle(batch_add, cx, head_y, circle_r * 1.24f,
+                            {col.r, col.g, col.b, 0.34f * alpha},
+                            {col.r, col.g, col.b, 0.0f}, 20);
+                // Vivid main circle body
+                push_circle(batch_alpha, cx, head_y, circle_r,
+                            {col.r, col.g, col.b, alpha},
+                            {col.r, col.g, col.b, alpha}, 24);
+                // Dark subculture inner core for high-speed stream readability
+                push_circle(batch_alpha, cx, head_y, circle_r * 0.56f,
+                            {0.027f, 0.039f, 0.086f, 0.56f * alpha},
+                            {0.027f, 0.039f, 0.086f, 0.50f * alpha}, 18);
+                // Bright center core dot
+                push_circle(batch_alpha, cx, head_y, circle_r * 0.23f,
+                            {1.0f, 1.0f, 1.0f, 0.96f * alpha},
+                            {1.0f, 1.0f, 1.0f, 0.85f * alpha}, 12);
+                // Crisp outer white rim ring
+                push_ring(batch_alpha, cx, head_y, circle_r - 5.0f, circle_r,
+                          {1.0f, 1.0f, 1.0f, 0.90f * alpha}, 24);
+            } else {
+                push_rect(batch_add, x - 5.0f, head_y - note_h * 0.5f - 5.0f, note_w + 10.0f, note_h + 10.0f,
+                          {col.r, col.g, col.b, 0.28f * alpha});
+                push_rect(batch_alpha, x, head_y - note_h * 0.5f, note_w, note_h,
+                          {col.r, col.g, col.b, alpha});
+                push_rect(batch_alpha, x + 8.0f, head_y - note_h * 0.5f + 5.0f, note_w - 16.0f, note_h * 0.22f,
+                          {1.0f, 1.0f, 1.0f, 0.68f * alpha});
+            }
         }
 
         // 6. Diamond Hit-Burst Particles (Additive)
@@ -937,11 +1168,11 @@ struct NativeAppState {
             push_diamond(batch_add, p.x, p.y, r, r, {p.col.r, p.col.g, p.col.b, ratio});
         }
 
-        // 7. Live Hit Error Bar above Judgment Line
+        // 7. Live Hit Error Bar
         const auto& st = engine->stats();
         const float bar_w = fw * 0.58f;
         const float bar_x = (fw - bar_w) * 0.5f;
-        const float bar_y = hit_y - fh * 0.032f;
+        const float bar_y = hit_y - (circle_notes ? (circle_r + fh * 0.022f) : (fh * 0.032f));
         const float max_span_ms = 150.0f;
 
         push_rect(batch_alpha, bar_x, bar_y - 4.0f, bar_w, 8.0f, {0.06f, 0.09f, 0.16f, 0.78f});
@@ -1005,38 +1236,45 @@ struct NativeAppState {
             }
         }
 
-        // 9. Top Interactive Arcade HUD Strip (9% height)
-        const float hud_h = fh * 0.095f;
+        // 9. Top Interactive Arcade HUD Strip (9.5% height)
+        const float hud_h = fh * 0.098f;
         push_quad(batch_alpha, 0.0f, 0.0f, fw, hud_h,
                   {0.027f, 0.039f, 0.086f, 0.96f},
-                  {0.027f, 0.039f, 0.086f, 0.72f});
-
-        // Top luminous hairline
+                  {0.027f, 0.039f, 0.086f, 0.74f});
         push_rect(batch_alpha, 0.0f, 0.0f, fw, 4.0f, {0.220f, 0.741f, 0.973f, 0.95f});
 
-        // 4 Interactive Control Pills across top-left (Track, Speed-, Speed+, AUTO)
+        // 5 Interactive Pills across top-left: [TRK] [LOAD] [CIR/BAR] [SPD] [AUTO]
         const float btn_y = hud_h * 0.14f;
         const float btn_h = hud_h * 0.42f;
-        const float btn_w = fw * 0.13f;
-        const float gap = fw * 0.015f;
-        const float bx0 = fw * 0.025f;
+        const float btn_w = fw * 0.112f;
+        const float gap = fw * 0.011f;
+        const float bx0 = fw * 0.020f;
 
+        const bool cur_imported = (!playlist.empty() && playlist[current_track].is_imported);
         char trk_lbl[8];
-        std::snprintf(trk_lbl, sizeof(trk_lbl), "T%u", static_cast<unsigned>(current_track + 1));
+        std::snprintf(trk_lbl, sizeof(trk_lbl), "%c%u",
+                      cur_imported ? 'I' : 'T',
+                      static_cast<unsigned>(current_track + 1));
         char spd_lbl[8];
         std::snprintf(spd_lbl, sizeof(spd_lbl), "S%d", scroll_speed);
 
         auto draw_pill = [&](float x, float w, const char* txt, ColorRGBA bg, ColorRGBA fg) {
             push_rect(batch_alpha, x, btn_y, w, btn_h, bg);
-            push_text(batch_alpha, txt, x + w * 0.5f, btn_y + btn_h * 0.5f, fw * 0.0052f, fg, true);
+            push_text(batch_alpha, txt, x + w * 0.5f, btn_y + btn_h * 0.5f, fw * 0.0044f, fg, true);
         };
 
-        draw_pill(bx0, btn_w, trk_lbl, {0.10f, 0.15f, 0.28f, 0.92f}, {0.992f, 0.878f, 0.278f, 1.0f});
-        draw_pill(bx0 + (btn_w + gap), btn_w, spd_lbl, {0.10f, 0.15f, 0.28f, 0.92f}, {0.220f, 0.741f, 0.973f, 1.0f});
-        draw_pill(bx0 + (btn_w + gap) * 2.0f, btn_w * 1.15f, "AUTO",
+        draw_pill(bx0 + (btn_w + gap) * 0.0f, btn_w, trk_lbl,
+                  {0.10f, 0.15f, 0.28f, 0.92f}, {0.992f, 0.878f, 0.278f, 1.0f});
+        draw_pill(bx0 + (btn_w + gap) * 1.0f, btn_w * 1.15f, "LOAD",
+                  {0.12f, 0.28f, 0.22f, 0.94f}, {0.30f, 0.95f, 0.68f, 1.0f});
+        draw_pill(bx0 + (btn_w + gap) * 2.15f, btn_w, circle_notes ? "CIR" : "BAR",
+                  circle_notes ? ColorRGBA{0.22f, 0.14f, 0.32f, 0.94f} : ColorRGBA{0.10f, 0.15f, 0.28f, 0.92f},
+                  circle_notes ? ColorRGBA{0.984f, 0.443f, 0.522f, 1.0f} : ColorRGBA{0.220f, 0.741f, 0.973f, 1.0f});
+        draw_pill(bx0 + (btn_w + gap) * 3.15f, btn_w, spd_lbl,
+                  {0.10f, 0.15f, 0.28f, 0.92f}, {0.220f, 0.741f, 0.973f, 1.0f});
+        draw_pill(bx0 + (btn_w + gap) * 4.15f, btn_w * 1.08f, "AUTO",
                   auto_play ? ColorRGBA{0.992f, 0.750f, 0.180f, 0.92f} : ColorRGBA{0.10f, 0.15f, 0.28f, 0.92f},
                   auto_play ? ColorRGBA{0.05f, 0.07f, 0.12f, 1.0f} : ColorRGBA{0.75f, 0.80f, 0.88f, 1.0f});
-        draw_pill(bx0 + (btn_w + gap) * 3.15f, btn_w, "RST", {0.14f, 0.12f, 0.22f, 0.92f}, {0.984f, 0.443f, 0.522f, 1.0f});
 
         // Score & Accuracy (top-right)
         char score_buf[16];
@@ -1044,8 +1282,8 @@ struct NativeAppState {
         char acc_buf[16];
         std::snprintf(acc_buf, sizeof(acc_buf), "%.2f%%", st.accuracy);
 
-        push_text(batch_alpha, score_buf, fw * 0.81f, hud_h * 0.30f, fw * 0.0068f, {1.0f, 1.0f, 1.0f, 1.0f}, true);
-        push_text(batch_alpha, acc_buf, fw * 0.84f, hud_h * 0.62f, fw * 0.0052f, {0.220f, 0.741f, 0.973f, 1.0f}, true);
+        push_text(batch_alpha, score_buf, fw * 0.835f, hud_h * 0.30f, fw * 0.0062f, {1.0f, 1.0f, 1.0f, 1.0f}, true);
+        push_text(batch_alpha, acc_buf, fw * 0.855f, hud_h * 0.62f, fw * 0.0048f, {0.220f, 0.741f, 0.973f, 1.0f}, true);
 
         // HP Bar
         const float hp_pct = std::clamp(st.hp / 100.0f, 0.0f, 1.0f);
@@ -1053,15 +1291,14 @@ struct NativeAppState {
             ? ColorRGBA{0.220f, 0.741f, 0.973f, 0.96f}
             : (st.hp > 25.0f ? ColorRGBA{0.984f, 0.749f, 0.141f, 0.96f}
                              : ColorRGBA{0.957f, 0.247f, 0.369f, 0.96f});
-        push_rect(batch_alpha, bx0, hud_h * 0.68f, fw * 0.54f, 10.0f, {0.12f, 0.16f, 0.26f, 0.90f});
-        push_rect(batch_alpha, bx0, hud_h * 0.68f, fw * 0.54f * hp_pct, 10.0f, hp_col);
+        push_rect(batch_alpha, bx0, hud_h * 0.70f, fw * 0.62f, 10.0f, {0.12f, 0.16f, 0.26f, 0.90f});
+        push_rect(batch_alpha, bx0, hud_h * 0.70f, fw * 0.62f * hp_pct, 10.0f, hp_col);
 
         // Song Progress Hairline
         const float prog = std::clamp(song_ms / static_cast<float>(std::max(1, engine->chart().duration_ms)), 0.0f, 1.0f);
         push_rect(batch_alpha, 0.0f, hud_h - 4.0f, fw, 4.0f, {0.10f, 0.14f, 0.24f, 0.85f});
         push_rect(batch_alpha, 0.0f, hud_h - 4.0f, fw * prog, 4.0f, {0.984f, 0.443f, 0.522f, 0.95f});
 
-        // Flush dual passes
         flush_batch(batch_alpha, false);
         flush_batch(batch_add, true);
 
@@ -1081,7 +1318,6 @@ int32_t handle_input(android_app* app, AInputEvent* event) {
         >> AMOTION_EVENT_ACTION_POINTER_INDEX_SHIFT;
     const int32_t ptr_id = AMotionEvent_getPointerId(event, ptr_index);
 
-    // Hardware-accurate CLOCK_MONOTONIC touch timestamp (nanoseconds -> sub-ms song time)
     const int64_t event_ns = AMotionEvent_getEventTime(event);
     const float song_ms = st->song_time_at_event_ns(event_ns);
 
@@ -1091,32 +1327,41 @@ int32_t handle_input(android_app* app, AInputEvent* event) {
         const float fw = static_cast<float>(st->width);
         const float fh = static_cast<float>(st->height);
 
-        // Top HUD control buttons (top 9.5% of screen)
-        if (y < fh * 0.095f) {
-            const float bx0 = fw * 0.025f;
-            const float btn_w = fw * 0.13f;
-            const float gap = fw * 0.015f;
-            if (x >= bx0 && x <= bx0 + btn_w) {
-                // Switch built-in track (T1 -> T2 -> T3)
-                st->load_track(static_cast<uint8_t>((st->current_track + 1) % 3));
+        // Top HUD Controls (top 9.8% of screen)
+        if (y < fh * 0.098f) {
+            const float bx0 = fw * 0.020f;
+            const float btn_w = fw * 0.112f;
+            const float gap = fw * 0.011f;
+
+            const float x0 = bx0;
+            const float x1 = bx0 + (btn_w + gap) * 1.0f;
+            const float x2 = bx0 + (btn_w + gap) * 2.15f;
+            const float x3 = bx0 + (btn_w + gap) * 3.15f;
+            const float x4 = bx0 + (btn_w + gap) * 4.15f;
+
+            if (x >= x0 && x <= x0 + btn_w) {
+                st->load_track(st->current_track + 1);
                 return 1;
             }
-            const float b1 = bx0 + (btn_w + gap);
-            if (x >= b1 && x <= b1 + btn_w) {
-                // Cycle scroll speed (18 -> 21 -> 24 -> 27 -> 30 -> 33 -> 18)
+            if (x >= x1 && x <= x1 + btn_w * 1.15f) {
+                st->open_file_picker_jni();
+                return 1;
+            }
+            if (x >= x2 && x <= x2 + btn_w) {
+                st->circle_notes = !st->circle_notes;
+                return 1;
+            }
+            if (x >= x3 && x <= x3 + btn_w) {
                 st->scroll_speed = (st->scroll_speed >= 33) ? 18 : (st->scroll_speed + 3);
                 return 1;
             }
-            const float b2 = bx0 + (btn_w + gap) * 2.0f;
-            if (x >= b2 && x <= b2 + btn_w * 1.15f) {
-                // Toggle AUTO demo mode
+            if (x >= x4 && x <= x4 + btn_w * 1.08f) {
                 st->auto_play = !st->auto_play;
                 st->engine->set_auto_play(st->auto_play);
                 return 1;
             }
-            const float b3 = bx0 + (btn_w + gap) * 3.15f;
-            if (x >= b3 && x <= b3 + btn_w) {
-                // Restart current track
+            // Tapping right score area restarts current track
+            if (x > fw * 0.68f) {
                 st->load_track(st->current_track);
                 return 1;
             }
@@ -1159,7 +1404,10 @@ void handle_cmd(android_app* app, int32_t cmd) {
             if (app->window) {
                 st->init_gl(app->window);
                 st->audio.start();
-                st->load_track(st->current_track);
+                st->init_builtin_playlist();
+                if (!st->engine) {
+                    st->load_track(st->current_track);
+                }
                 st->running = true;
             }
             break;
@@ -1175,8 +1423,76 @@ void handle_cmd(android_app* app, int32_t cmd) {
 
 } // namespace
 
+// JNI callback invoked by ManiaActivity.java after importing .osu / .osz + decoded PCM audio
+extern "C" JNIEXPORT jint JNICALL
+Java_com_maniav4_emulator_ManiaActivity_nativeOnBeatmapImported(
+    JNIEnv* env,
+    jclass /*clazz*/,
+    jobjectArray osuTexts,
+    jshortArray pcmInterleaved,
+    jint sampleRate,
+    jint channels) {
+    if (!osuTexts) return 0;
+
+    std::vector<maniav4::Chart> parsed_charts;
+    const jsize count = env->GetArrayLength(osuTexts);
+    for (jsize i = 0; i < count; ++i) {
+        auto jstr = static_cast<jstring>(env->GetObjectArrayElement(osuTexts, i));
+        if (!jstr) continue;
+        const char* chars = env->GetStringUTFChars(jstr, nullptr);
+        if (chars) {
+            auto parsed = maniav4::parse_osu_beatmap(chars);
+            if (parsed.has_value()) {
+                parsed_charts.push_back(std::move(*parsed));
+            }
+            env->ReleaseStringUTFChars(jstr, chars);
+        }
+        env->DeleteLocalRef(jstr);
+    }
+
+    if (parsed_charts.empty()) return 0;
+
+    std::shared_ptr<ImportedPcmData> pcm_ptr;
+    if (pcmInterleaved && sampleRate > 0 && channels > 0) {
+        const jsize total_shorts = env->GetArrayLength(pcmInterleaved);
+        if (total_shorts > 0) {
+            jshort* raw = env->GetShortArrayElements(pcmInterleaved, nullptr);
+            if (raw) {
+                pcm_ptr = std::make_shared<ImportedPcmData>();
+                pcm_ptr->sample_rate = static_cast<int>(sampleRate);
+                const size_t frames = static_cast<size_t>(total_shorts) / static_cast<size_t>(channels);
+                pcm_ptr->stereo_samples.resize(frames * 2);
+                constexpr float kInvShort = 1.0f / 32768.0f;
+                if (channels == 1) {
+                    for (size_t f = 0; f < frames; ++f) {
+                        const float v = static_cast<float>(raw[f]) * kInvShort;
+                        pcm_ptr->stereo_samples[f * 2] = v;
+                        pcm_ptr->stereo_samples[f * 2 + 1] = v;
+                    }
+                } else {
+                    for (size_t f = 0; f < frames; ++f) {
+                        pcm_ptr->stereo_samples[f * 2] = static_cast<float>(raw[f * channels]) * kInvShort;
+                        pcm_ptr->stereo_samples[f * 2 + 1] = static_cast<float>(raw[f * channels + 1]) * kInvShort;
+                    }
+                }
+                env->ReleaseShortArrayElements(pcmInterleaved, raw, JNI_ABORT);
+            }
+        }
+    }
+
+    const int loaded = static_cast<int>(parsed_charts.size());
+    {
+        std::lock_guard<std::mutex> lock(g_import_mutex);
+        g_pending_import.charts = std::move(parsed_charts);
+        g_pending_import.audio = std::move(pcm_ptr);
+        g_pending_import.ready = true;
+    }
+    return loaded;
+}
+
 extern "C" void android_main(android_app* app) {
     NativeAppState state;
+    state.app = app;
     app->userData = &state;
     app->onAppCmd = handle_cmd;
     app->onInputEvent = handle_input;

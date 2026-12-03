@@ -623,9 +623,11 @@ function renderStage(
   ctx.fillStyle = "rgba(253, 224, 71, 0.96)";
   ctx.fillRect(0, hitY - 2, w, 4);
 
-  // 5. Render 3-Layer Glossy Notes & Hold Bodies
+  // 5. Render 3-Layer Glossy Notes (Bar or Circle skin) & Hold Bodies
   const padX = Math.max(4, laneW * 0.075);
   const noteW = laneW - padX * 2;
+  const circleR = Math.min(noteW * 0.44, Math.max(15, h * 0.031));
+  const isCircle = settings.noteShape === "circle";
   const notes = engine.notes;
   const futureCutoff = songMs + visibleMs + 200;
 
@@ -641,9 +643,10 @@ function renderStage(
 
     const minY = Math.min(headY, tailY);
     const maxY = Math.max(headY, tailY);
-    if (maxY < -40 || minY > h + 40) continue;
+    if (maxY < -44 || minY > h + 44) continue;
 
     const x = note.lane * laneW + padX;
+    const cx = note.lane * laneW + laneW * 0.5;
     const isInner = note.lane === 1 || note.lane === 2;
     const fill = isInner ? theme.inner : theme.outer;
     const holdFill = isInner ? theme.holdInner : theme.holdOuter;
@@ -655,34 +658,92 @@ function renderStage(
     if (note.isHold) {
       const bodyTop = Math.min(headY, tailY);
       const bodyH = Math.abs(headY - tailY);
-      const bodyInset = noteW * 0.13;
-      ctx.fillStyle = holdFill;
-      ctx.fillRect(x + bodyInset, bodyTop, noteW - bodyInset * 2, bodyH);
+      if (isCircle) {
+        const bodyW = circleR * 1.18;
+        ctx.fillStyle = holdFill;
+        ctx.fillRect(cx - bodyW * 0.5, bodyTop, bodyW, bodyH);
 
-      // Luminous animated energy core inside LN
-      ctx.fillStyle = hexWithAlpha(fill, 0.72 + 0.2 * beatPulse);
-      ctx.fillRect(x + noteW * 0.43, bodyTop, noteW * 0.14, bodyH);
+        // Luminous animated energy spine inside circle LN
+        ctx.fillStyle = hexWithAlpha(fill, 0.72 + 0.2 * beatPulse);
+        ctx.fillRect(cx - bodyW * 0.16, bodyTop, bodyW * 0.32, bodyH);
 
-      // Tail cap
-      ctx.fillStyle = fill;
-      roundRect(ctx, x + bodyInset * 0.45, tailY - 4.5, noteW - bodyInset * 0.9, 9, 3);
-      ctx.fill();
+        // Circular tail cap
+        ctx.fillStyle = fill;
+        ctx.beginPath();
+        ctx.arc(cx, tailY, circleR * 0.62, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.strokeStyle = "rgba(255, 255, 255, 0.75)";
+        ctx.lineWidth = 1.8;
+        ctx.stroke();
+      } else {
+        const bodyInset = noteW * 0.13;
+        ctx.fillStyle = holdFill;
+        ctx.fillRect(x + bodyInset, bodyTop, noteW - bodyInset * 2, bodyH);
+
+        // Luminous animated energy core inside LN
+        ctx.fillStyle = hexWithAlpha(fill, 0.72 + 0.2 * beatPulse);
+        ctx.fillRect(x + noteW * 0.43, bodyTop, noteW * 0.14, bodyH);
+
+        // Tail cap
+        ctx.fillStyle = fill;
+        roundRect(ctx, x + bodyInset * 0.45, tailY - 4.5, noteW - bodyInset * 0.9, 9, 3);
+        ctx.fill();
+      }
     }
 
-    // Outer bloom halo
-    ctx.fillStyle = hexWithAlpha(fill, 0.28);
-    roundRect(ctx, x - 2, headY - noteHeight / 2 - 2, noteW + 4, noteHeight + 4, 6);
-    ctx.fill();
+    if (isCircle) {
+      // Outer neon bloom aura
+      ctx.fillStyle = hexWithAlpha(fill, 0.28);
+      ctx.beginPath();
+      ctx.arc(cx, headY, circleR + 4, 0, Math.PI * 2);
+      ctx.fill();
 
-    // Main note body
-    ctx.fillStyle = fill;
-    roundRect(ctx, x, headY - noteHeight / 2, noteW, noteHeight, 4);
-    ctx.fill();
+      // Main vivid circle body
+      ctx.fillStyle = fill;
+      ctx.beginPath();
+      ctx.arc(cx, headY, circleR, 0, Math.PI * 2);
+      ctx.fill();
 
-    // Crisp specular highlight bar
-    ctx.fillStyle = "rgba(255, 255, 255, 0.65)";
-    roundRect(ctx, x + 4, headY - noteHeight / 2 + 2.5, noteW - 8, 3.5, 2);
-    ctx.fill();
+      // Inner subculture dark core ring for crisp rhythm readability
+      ctx.fillStyle = "rgba(7, 10, 22, 0.48)";
+      ctx.beginPath();
+      ctx.arc(cx, headY, circleR * 0.56, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Bright inner diamond/dot core
+      ctx.fillStyle = "rgba(255, 255, 255, 0.92)";
+      ctx.beginPath();
+      ctx.arc(cx, headY, circleR * 0.22, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Crisp white rim + glossy top arc highlight
+      ctx.strokeStyle = "rgba(255, 255, 255, 0.88)";
+      ctx.lineWidth = 2.2;
+      ctx.beginPath();
+      ctx.arc(cx, headY, circleR - 1, 0, Math.PI * 2);
+      ctx.stroke();
+
+      ctx.strokeStyle = "rgba(255, 255, 255, 0.65)";
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.arc(cx, headY, circleR * 0.76, -Math.PI * 0.82, -Math.PI * 0.18);
+      ctx.stroke();
+    } else {
+      // Outer bloom halo
+      ctx.fillStyle = hexWithAlpha(fill, 0.28);
+      roundRect(ctx, x - 2, headY - noteHeight / 2 - 2, noteW + 4, noteHeight + 4, 6);
+      ctx.fill();
+
+      // Main note body
+      ctx.fillStyle = fill;
+      roundRect(ctx, x, headY - noteHeight / 2, noteW, noteHeight, 4);
+      ctx.fill();
+
+      // Crisp specular highlight bar
+      ctx.fillStyle = "rgba(255, 255, 255, 0.65)";
+      roundRect(ctx, x + 4, headY - noteHeight / 2 + 2.5, noteW - 8, 3.5, 2);
+      ctx.fill();
+    }
 
     ctx.restore();
   }
@@ -693,6 +754,7 @@ function renderStage(
 
   for (let lane = 0; lane < 4; lane++) {
     const x = lane * laneW;
+    const cx = x + laneW * 0.5;
     const isInner = lane === 1 || lane === 2;
     const accent = isInner ? theme.inner : theme.outer;
     const st = engine.lanes[lane];
@@ -708,13 +770,33 @@ function renderStage(
     ctx.lineWidth = st.pressed ? 2 : 1;
     ctx.strokeRect(x + 2.5, padTop + 0.5, laneW - 5, padHeight - 1);
 
+    // Circle-skin target ring right on the judgment line
+    if (isCircle) {
+      ctx.save();
+      ctx.fillStyle = st.pressed ? hexWithAlpha(accent, 0.35) : "rgba(7, 10, 22, 0.58)";
+      ctx.beginPath();
+      ctx.arc(cx, hitY, circleR, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.strokeStyle = st.pressed ? "#FFFFFF" : hexWithAlpha(accent, 0.85);
+      ctx.lineWidth = st.pressed ? 3 : 2.2;
+      ctx.beginPath();
+      ctx.arc(cx, hitY, circleR, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.restore();
+    }
+
     if (!reducedMotion && st.flashAlpha > 0.04) {
       ctx.save();
       ctx.strokeStyle = hexWithAlpha(accent, st.flashAlpha * 0.95);
       ctx.lineWidth = 2.5;
       const r = (1 - st.flashAlpha) * 26 + 12;
       ctx.beginPath();
-      ctx.ellipse(x + laneW / 2, hitY, r * 1.25, r * 0.48, 0, 0, Math.PI * 2);
+      if (isCircle) {
+        ctx.arc(cx, hitY, circleR + (1 - st.flashAlpha) * 18, 0, Math.PI * 2);
+      } else {
+        ctx.ellipse(cx, hitY, r * 1.25, r * 0.48, 0, 0, Math.PI * 2);
+      }
       ctx.stroke();
       ctx.restore();
     }
@@ -723,7 +805,7 @@ function renderStage(
     ctx.font = '700 13px "Chakra Petch", Pretendard, system-ui, sans-serif';
     ctx.textAlign = "center";
     ctx.textBaseline = "middle";
-    ctx.fillText(KEY_LABELS[lane], x + laneW / 2, padTop + padHeight / 2);
+    ctx.fillText(KEY_LABELS[lane], cx, padTop + padHeight / 2);
   }
 
   // 7. Diamond Hit-Burst Particles

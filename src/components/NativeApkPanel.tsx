@@ -5,24 +5,24 @@ const BUILD_CMDS = `# 1) Android Studio / Gradle로 바로 APK 빌드
 cd native-android
 gradle assembleRelease
 
-# 생성된 고성능 APK 위치 (v1.1.0)
+# 생성된 고성능 APK 위치 (v1.2.0)
 # native-android/app/build/outputs/apk/release/MANIA-V4-4K-portrait-release.apk`;
 
 const REPO_URL = "https://github.com/apple01234/mania-v4-android";
-const RELEASE_URL = "https://github.com/apple01234/mania-v4-android/releases/tag/v1.1.0";
+const RELEASE_URL = "https://github.com/apple01234/mania-v4-android/releases/tag/v1.2.0";
 
 const MODULES = [
   {
-    name: "core/mania_engine.cpp",
-    role: "C++20 무할당 4K 판정·롱노트·히트에러 링 버퍼·AUTO 엔진 + 내장 3곡",
+    name: "core/mania_engine.cpp & osu_parser.cpp",
+    role: "C++20 무할당 4K 판정·롱노트·히트에러·AUTO 엔진 + BOM/중복제거 .osu 파서",
   },
   {
-    name: "core/osu_parser.cpp",
-    role: "네이티브 .osu 채보 파서 (4K 레인 매핑, BPM, 롱노트 endTime 파싱)",
+    name: "java/.../ManiaActivity.java",
+    role: "안드로이드 파일 선택기(.osu/.osz) + ZIP 해제 + MediaCodec 실제 음원 PCM 디코딩",
   },
   {
     name: "app/src/main/cpp/android_main.cpp",
-    role: "하드웨어 타임스탬프 멀티터치 + 4x MSAA·가산 블룸 OpenGL ES 3.0 + 스테레오 AAudio 신스/폴리포닉 타격음",
+    role: "하드웨어 타임스탬프 멀티터치 + 서클/바형 4x MSAA OpenGL ES 3.0 + 스테레오 AAudio(외부 음원+신스)",
   },
   {
     name: "app/src/main/cpp/CMakeLists.txt",
@@ -48,13 +48,12 @@ export default function NativeApkPanel() {
       <div className="p-3.5 rounded-xl bg-emerald-500/10 border border-emerald-500/30 space-y-2">
         <div className="flex items-center gap-2 text-emerald-300 font-bold text-xs">
           <CheckCircle2 className="w-4 h-4 shrink-0" aria-hidden="true" />
-          <span>C++20 Android APK v1.1.0 고퀄리티·초저지연 엔진</span>
+          <span>C++20 Android APK v1.2.0 (.osu/.osz 불러오기 · 서클 노트)</span>
         </div>
         <p className="text-xs text-slate-300 leading-relaxed">
-          <strong className="text-white" translate="no">
-            하드웨어 타임스탬프 멀티터치 · 4x MSAA OpenGL ES 3.0 · 스테레오 AAudio
-          </strong>
-          로 8성부 폴리포닉 타격음, 실시간 BGM, 160파티클, 콤보·판정·히트에러바를 구현했어요. GitHub 릴리스에서 서명된 APK를 바로 내려받을 수 있어요.
+          상단 <strong className="text-white" translate="no">LOAD</strong> 버튼으로 폰의{" "}
+          <strong className="text-white" translate="no">.osu / .osz</strong> 채보와 실제 음원(MP3·OGG·WAV)을 바로 불러오고,{" "}
+          <strong className="text-white" translate="no">CIR / BAR</strong> 버튼으로 서클 노트와 바형 노트를 즉시 전환할 수 있어요.
         </p>
         <div className="flex flex-wrap gap-2 pt-0.5">
           <a

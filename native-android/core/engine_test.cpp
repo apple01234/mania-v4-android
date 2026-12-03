@@ -91,7 +91,16 @@ HPDrainRate:7
         assert(auto_eng.stats().counts[static_cast<size_t>(Judgment::MISS)] == 0);
     }
 
-    std::cout << "C++20 ManiaEngine v1.1 (3 tracks + AUTO + HitError + OsuParser) PASSED! Score="
+    // Verify UTF-8 BOM & 7K->4K duplicate lane collision dedupe
+    const std::string bom_osu = std::string("\xEF\xBB\xBF") +
+        "osu file format v14\n[Metadata]\nTitle: BOM Map\n[HitObjects]\n"
+        "32,192,1000,1,0,0:0:0:0:\n80,192,1000,1,0,0:0:0:0:\n";
+    auto bom_parsed = parse_osu_beatmap(bom_osu);
+    assert(bom_parsed.has_value());
+    assert(bom_parsed->title == "BOM Map");
+    assert(bom_parsed->notes.size() == 1);
+
+    std::cout << "C++20 ManiaEngine v1.2 (3 tracks + AUTO + HitError + BOM/Dedupe OsuParser) PASSED! Score="
               << engine.stats().score << " Acc=" << engine.stats().accuracy << "%\n";
     return 0;
 }

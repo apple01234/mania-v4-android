@@ -347,6 +347,7 @@ export default function Home() {
                 const color = isInner ? theme.inner : theme.outer;
                 const glow = isInner ? theme.innerGlow : theme.outerGlow;
                 const isFlashing = previewFlashLane === lane;
+                const isCircleNote = settings.noteShape === "circle";
                 return (
                   <div
                     key={lane}
@@ -355,7 +356,7 @@ export default function Home() {
                     {lane === 1 ? (
                       <div
                         aria-hidden="true"
-                        className="mx-2.5 rounded-t-xs opacity-45"
+                        className={`${isCircleNote ? "mx-auto w-7" : "mx-2.5"} rounded-t-xs opacity-45`}
                         style={{
                           height: 82,
                           backgroundColor: color,
@@ -363,15 +364,31 @@ export default function Home() {
                         }}
                       />
                     ) : null}
-                    <div
-                      aria-hidden="true"
-                      className="mx-1.5 h-4 rounded-xs"
-                      style={{
-                        backgroundColor: color,
-                        boxShadow: `0 0 14px ${glow}`,
-                        transform: `translateY(-${PREVIEW_OFFSETS[lane]}px)`,
-                      }}
-                    />
+                    {isCircleNote ? (
+                      <div
+                        aria-hidden="true"
+                        className="mx-auto w-10 h-10 rounded-full border-2 border-white/90 flex items-center justify-center"
+                        style={{
+                          backgroundColor: color,
+                          boxShadow: `0 0 16px ${glow}`,
+                          transform: `translateY(-${PREVIEW_OFFSETS[lane]}px)`,
+                        }}
+                      >
+                        <span className="w-5 h-5 rounded-full bg-[#070A16]/55 flex items-center justify-center">
+                          <span className="w-2 h-2 rounded-full bg-white/90" />
+                        </span>
+                      </div>
+                    ) : (
+                      <div
+                        aria-hidden="true"
+                        className="mx-1.5 h-4 rounded-xs"
+                        style={{
+                          backgroundColor: color,
+                          boxShadow: `0 0 14px ${glow}`,
+                          transform: `translateY(-${PREVIEW_OFFSETS[lane]}px)`,
+                        }}
+                      />
+                    )}
                     <button
                       type="button"
                       onClick={() => triggerPreviewLane(lane)}
@@ -441,15 +458,21 @@ export default function Home() {
                     <span>{settings.autoPlay ? "AUTO 데모 시작" : "플레이 시작"}</span>
                   </button>
 
-                  <div className="flex items-center justify-center gap-1.5 text-[11px] text-slate-300">
+                  <div className="flex flex-wrap items-center justify-center gap-1.5 text-[11px] text-slate-300">
                     <span className="px-2 py-0.5 rounded bg-slate-900/85 border border-slate-700/70 tabular-nums">
                       배속 {settings.scrollSpeed}
                     </span>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        updateSetting("noteShape", settings.noteShape === "circle" ? "bar" : "circle")
+                      }
+                      className="px-2 py-0.5 rounded bg-slate-900/90 border border-sky-400/50 text-sky-200 hover:bg-slate-800 transition-colors"
+                    >
+                      {settings.noteShape === "circle" ? "서클 노트" : "바형 노트"}
+                    </button>
                     <span className="px-2 py-0.5 rounded bg-slate-900/85 border border-slate-700/70">
                       {settings.upscroll ? "업스크롤" : "다운스크롤"}
-                    </span>
-                    <span className="px-2 py-0.5 rounded bg-slate-900/85 border border-slate-700/70 tabular-nums">
-                      싱크 {settings.audioOffsetMs >= 0 ? `+${settings.audioOffsetMs}` : settings.audioOffsetMs}ms
                     </span>
                   </div>
                 </div>
@@ -796,6 +819,50 @@ export default function Home() {
                   className="w-full accent-sky-400"
                 />
               </div>
+
+              <fieldset className="space-y-1.5">
+                <legend className="font-bold text-slate-200 block">노트 모양 스킨</legend>
+                <div className="grid grid-cols-2 gap-2">
+                  {(
+                    [
+                      { id: "circle" as const, label: "서클 노트 (원형)" },
+                      { id: "bar" as const, label: "바형 노트 (직사각)" },
+                    ] as const
+                  ).map((shape) => {
+                    const active = settings.noteShape === shape.id;
+                    return (
+                      <button
+                        key={shape.id}
+                        type="button"
+                        aria-pressed={active}
+                        onClick={() => updateSetting("noteShape", shape.id)}
+                        className={`p-2.5 rounded-lg border flex items-center justify-center gap-2 transition-colors ${
+                          active
+                            ? "border-sky-400 bg-slate-800 text-white"
+                            : "border-slate-800 bg-slate-900/70 text-slate-400 hover:border-slate-700"
+                        }`}
+                      >
+                        {shape.id === "circle" ? (
+                          <span
+                            aria-hidden="true"
+                            className="w-4 h-4 rounded-full border-2 border-white flex items-center justify-center"
+                            style={{ backgroundColor: theme.outer }}
+                          >
+                            <span className="w-1.5 h-1.5 rounded-full bg-white" />
+                          </span>
+                        ) : (
+                          <span
+                            aria-hidden="true"
+                            className="w-6 h-2.5 rounded-xs"
+                            style={{ backgroundColor: theme.outer }}
+                          />
+                        )}
+                        <span className="text-[11px] font-bold">{shape.label}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </fieldset>
 
               <fieldset className="space-y-1.5">
                 <legend className="font-bold text-slate-200 block">4K 노트 색상 테마</legend>

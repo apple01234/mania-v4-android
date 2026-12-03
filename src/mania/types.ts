@@ -2,6 +2,8 @@ export type JudgmentKind = "MAX" | "300" | "200" | "100" | "50" | "MISS";
 
 export type LaneColorTheme = "subculture" | "classic" | "arcade";
 
+export type NoteShape = "bar" | "circle";
+
 export interface ManiaNote {
   id: number;
   lane: 0 | 1 | 2 | 3;
@@ -47,6 +49,7 @@ export interface PlaySettings {
   bgmVolume: number; // 0..1
   hitsoundVolume: number; // 0..1
   laneTheme: LaneColorTheme;
+  noteShape: NoteShape;
   showHitError: boolean;
   autoPlay: boolean;
   noFail: boolean;
@@ -102,6 +105,7 @@ export const DEFAULT_SETTINGS: PlaySettings = {
   bgmVolume: 0.72,
   hitsoundVolume: 0.65,
   laneTheme: "subculture",
+  noteShape: "circle",
   showHitError: true,
   autoPlay: false,
   noFail: true,

@@ -40,6 +40,14 @@ std::vector<std::string> split(const std::string& s, char delim) {
 } // namespace
 
 std::optional<Chart> parse_osu_beatmap(std::string_view content) {
+    // Strip UTF-8 BOM if present
+    if (content.size() >= 3 &&
+        static_cast<unsigned char>(content[0]) == 0xEF &&
+        static_cast<unsigned char>(content[1]) == 0xBB &&
+        static_cast<unsigned char>(content[2]) == 0xBF) {
+        content.remove_prefix(3);
+    }
+
     Chart chart;
     chart.title = "Untitled 4K";
     chart.artist = "Unknown";
@@ -130,6 +138,22 @@ std::optional<Chart> parse_osu_beatmap(std::string_view content) {
         if (a.time_ms != b.time_ms) return a.time_ms < b.time_ms;
         return a.lane < b.lane;
     });
+
+    // Deduplicate overlapping notes on the same lane/timestamp (when converting 5K-7K -> 4K)
+    std::vector<Note> deduped;
+    deduped.reserve(chart.notes.size());
+    for (const auto& n : chart.notes) {
+        if (!deduped.empty() &&
+            deduped.back().lane == n.lane &&
+            std::abs(deduped.back().time_ms - n.time_ms) <= 2) {
+            if (n.is_hold && !deduped.back().is_hold) {
+                deduped.back() = n;
+            }
+            continue;
+        }
+        deduped.push_back(n);
+    }
+    chart.notes = std::move(deduped);
 
     int32_t last_end = 0;
     for (const auto& n : chart.notes) {
