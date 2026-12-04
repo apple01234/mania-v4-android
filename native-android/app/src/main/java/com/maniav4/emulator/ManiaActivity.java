@@ -1,15 +1,24 @@
 package com.maniav4.emulator;
 
-import android.app.NativeActivity;
+import android.app.Activity;
+import android.content.Context;
 import android.content.Intent;
 import android.database.Cursor;
 import android.media.MediaCodec;
 import android.media.MediaExtractor;
 import android.media.MediaFormat;
 import android.net.Uri;
+import android.opengl.GLSurfaceView;
+import android.os.Build;
 import android.os.Bundle;
+import android.os.SystemClock;
 import android.provider.OpenableColumns;
 import android.util.Log;
+import android.view.DisplayCutout;
+import android.view.MotionEvent;
+import android.view.View;
+import android.view.WindowInsets;
+import android.view.WindowManager;
 import android.widget.Toast;
 
 import java.io.ByteArrayOutputStream;
@@ -29,10 +38,14 @@ import java.util.concurrent.Executors;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipInputStream;
 
-public class ManiaActivity extends NativeActivity {
+import javax.microedition.khronos.egl.EGL10;
+import javax.microedition.khronos.egl.EGLConfig;
+import javax.microedition.khronos.egl.EGLDisplay;
+import javax.microedition.khronos.opengles.GL10;
+
+public class ManiaActivity extends Activity {
     private static final String TAG = "MANIA_V4";
     private static final int REQ_OPEN_BEATMAP = 4041;
-    // Cap decoded PCM at ~30M samples (~10 min stereo 48kHz) to stay memory-safe
     private static final int MAX_PCM_SHORTS = 30_000_000;
 
     static {
@@ -40,7 +53,15 @@ public class ManiaActivity extends NativeActivity {
     }
 
     private final ExecutorService importExecutor = Executors.newSingleThreadExecutor();
+    private ManiaGLView glView;
 
+    private static native boolean nativeInitGL();
+    private static native void nativeResize(int width, int height);
+    private static native void nativeSetTopInset(float topInsetPx);
+    private static native void nativeRenderFrame();
+    private static native int nativeOnTouch(int action, int pointerId, float x, float y, float ageMs);
+    private static native void nativeOnPause();
+    private static native void nativeOnResume();
     private static native int nativeOnBeatmapImported(
             String[] osuTexts,
             short[] pcmInterleaved,
@@ -51,7 +72,31 @@ public class ManiaActivity extends NativeActivity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
-        // Also support opening .osu / .osz directly via Android "Open with"
+
+        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            WindowManager.LayoutParams lp = getWindow().getAttributes();
+            lp.layoutInDisplayCutoutMode =
+                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
+            getWindow().setAttributes(lp);
+        }
+
+        glView = new ManiaGLView(this);
+        setContentView(glView);
+        applyImmersiveMode();
+
+        glView.setOnApplyWindowInsetsListener((v, insets) -> {
+            float topInset = 0f;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                DisplayCutout cutout = insets.getDisplayCutout();
+                if (cutout != null) {
+                    topInset = Math.max(topInset, cutout.getSafeInsetTop());
+                }
+            }
+            nativeSetTopInset(topInset);
+            return insets;
+        });
+
         Intent intent = getIntent();
         if (intent != null && intent.getData() != null) {
             handleBeatmapUri(intent.getData());
@@ -66,7 +111,163 @@ public class ManiaActivity extends NativeActivity {
         }
     }
 
-    /** Called from C++ via JNI when the user taps the top HUD LOAD button. */
+    @Override
+    protected void onResume() {
+        super.onResume();
+        applyImmersiveMode();
+        if (glView != null) {
+            glView.onResume();
+        }
+        nativeOnResume();
+    }
+
+    @Override
+    protected void onPause() {
+        nativeOnPause();
+        if (glView != null) {
+            glView.onPause();
+        }
+        super.onPause();
+    }
+
+    @Override
+    public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        if (hasFocus) {
+            applyImmersiveMode();
+        }
+    }
+
+    @SuppressWarnings("deprecation")
+    private void applyImmersiveMode() {
+        View decor = getWindow().getDecorView();
+        decor.setSystemUiVisibility(
+                View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+                        | View.SYSTEM_UI_FLAG_FULLSCREEN
+                        | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                        | View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+                        | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                        | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+        );
+    }
+
+    /** Custom GLSurfaceView with 4x MSAA -> 2x MSAA -> RGBA8888 fallback and hardware touch timestamps. */
+    private final class ManiaGLView extends GLSurfaceView {
+        ManiaGLView(Context context) {
+            super(context);
+            setEGLContextClientVersion(2);
+            setPreserveEGLContextOnPause(true);
+            setEGLConfigChooser(new FallbackMsaaConfigChooser());
+            setRenderer(new ManiaRenderer());
+            setRenderMode(GLSurfaceView.RENDERMODE_CONTINUOUSLY);
+            setFocusable(true);
+            setFocusableInTouchMode(true);
+        }
+
+        @Override
+        public boolean onTouchEvent(MotionEvent event) {
+            final int action = event.getActionMasked();
+            final float ageMs = Math.max(0f, (float) (SystemClock.uptimeMillis() - event.getEventTime()));
+
+            if (action == MotionEvent.ACTION_CANCEL) {
+                for (int i = 0; i < event.getPointerCount(); i++) {
+                    nativeOnTouch(action, event.getPointerId(i), event.getX(i), event.getY(i), ageMs);
+                }
+                return true;
+            }
+
+            if (action == MotionEvent.ACTION_DOWN
+                    || action == MotionEvent.ACTION_POINTER_DOWN
+                    || action == MotionEvent.ACTION_UP
+                    || action == MotionEvent.ACTION_POINTER_UP) {
+                final int idx = event.getActionIndex();
+                final int ptrId = event.getPointerId(idx);
+                final int cmd = nativeOnTouch(action, ptrId, event.getX(idx), event.getY(idx), ageMs);
+                if (cmd == 1) {
+                    openBeatmapPicker();
+                }
+                return true;
+            }
+            return true;
+        }
+    }
+
+    private final class ManiaRenderer implements GLSurfaceView.Renderer {
+        @Override
+        public void onSurfaceCreated(GL10 gl, EGLConfig config) {
+            boolean ok = nativeInitGL();
+            if (!ok) {
+                showToast("그래픽 초기화에 실패했어요.");
+            }
+        }
+
+        @Override
+        public void onSurfaceChanged(GL10 gl, int width, int height) {
+            nativeResize(width, height);
+        }
+
+        @Override
+        public void onDrawFrame(GL10 gl) {
+            nativeRenderFrame();
+        }
+    }
+
+    /** Safe EGLConfigChooser: standard RGBA/RGB888 -> RGB565 -> minimal ES2 (avoids OEM window-MSAA black screens). */
+    private static final class FallbackMsaaConfigChooser implements GLSurfaceView.EGLConfigChooser {
+        private static final int EGL_OPENGL_ES2_BIT = 4;
+
+        @Override
+        public EGLConfig chooseConfig(EGL10 egl, EGLDisplay display) {
+            int[][] candidates = new int[][]{
+                    // 1. Standard opaque RGB888 (matches SurfaceView default opaque format cleanly)
+                    {
+                            EGL10.EGL_RENDERABLE_TYPE, EGL_OPENGL_ES2_BIT,
+                            EGL10.EGL_SURFACE_TYPE, EGL10.EGL_WINDOW_BIT,
+                            EGL10.EGL_RED_SIZE, 8,
+                            EGL10.EGL_GREEN_SIZE, 8,
+                            EGL10.EGL_BLUE_SIZE, 8,
+                            EGL10.EGL_DEPTH_SIZE, 0,
+                            EGL10.EGL_STENCIL_SIZE, 0,
+                            EGL10.EGL_NONE
+                    },
+                    // 2. Standard RGBA8888
+                    {
+                            EGL10.EGL_RENDERABLE_TYPE, EGL_OPENGL_ES2_BIT,
+                            EGL10.EGL_SURFACE_TYPE, EGL10.EGL_WINDOW_BIT,
+                            EGL10.EGL_RED_SIZE, 8,
+                            EGL10.EGL_GREEN_SIZE, 8,
+                            EGL10.EGL_BLUE_SIZE, 8,
+                            EGL10.EGL_ALPHA_SIZE, 8,
+                            EGL10.EGL_NONE
+                    },
+                    // 3. Universal RGB565 fallback
+                    {
+                            EGL10.EGL_RENDERABLE_TYPE, EGL_OPENGL_ES2_BIT,
+                            EGL10.EGL_SURFACE_TYPE, EGL10.EGL_WINDOW_BIT,
+                            EGL10.EGL_RED_SIZE, 5,
+                            EGL10.EGL_GREEN_SIZE, 6,
+                            EGL10.EGL_BLUE_SIZE, 5,
+                            EGL10.EGL_NONE
+                    },
+                    // 4. Minimal OpenGL ES 2.0 fallback
+                    {
+                            EGL10.EGL_RENDERABLE_TYPE, EGL_OPENGL_ES2_BIT,
+                            EGL10.EGL_NONE
+                    }
+            };
+
+            EGLConfig[] configs = new EGLConfig[1];
+            int[] numConfig = new int[1];
+            for (int[] spec : candidates) {
+                if (egl.eglChooseConfig(display, spec, configs, 1, numConfig)
+                        && numConfig[0] > 0 && configs[0] != null) {
+                    return configs[0];
+                }
+            }
+            throw new IllegalStateException("No matching EGLConfig found");
+        }
+    }
+
     public void openBeatmapPicker() {
         runOnUiThread(() -> {
             try {
@@ -193,7 +394,6 @@ public class ManiaActivity extends NativeActivity {
             return;
         }
 
-        // Find matching AudioFilename from first chosen chart
         File matchedAudio = findMatchingAudio(chosen.get(0), audioFiles);
         DecodedPcm pcm = null;
         if (matchedAudio != null) {
@@ -230,8 +430,7 @@ public class ManiaActivity extends NativeActivity {
             String line = raw.trim();
             if (line.equals("[HitObjects]")) break;
             if (line.startsWith("Mode:")) {
-                String v = line.substring(5).trim();
-                if (v.equals("3")) isMania = true;
+                if (line.substring(5).trim().equals("3")) isMania = true;
             } else if (line.startsWith("CircleSize:")) {
                 String v = line.substring(11).trim();
                 if (v.equals("4") || v.startsWith("4.0")) is4k = true;
@@ -261,7 +460,6 @@ public class ManiaActivity extends NativeActivity {
         int channels;
     }
 
-    /** Decode MP3/OGG/WAV/M4A via Android MediaExtractor + MediaCodec into 16-bit PCM. */
     private static DecodedPcm decodeAudioToPcm(File audioFile) throws Exception {
         MediaExtractor extractor = new MediaExtractor();
         extractor.setDataSource(audioFile.getAbsolutePath());

@@ -4,14 +4,6 @@ project(maniav4 LANGUAGES C CXX)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
-# Android Native App Glue
-add_library(native_app_glue STATIC
-    ${ANDROID_NDK}/sources/android/native_app_glue/android_native_app_glue.c
-)
-target_include_directories(native_app_glue PUBLIC
-    ${ANDROID_NDK}/sources/android/native_app_glue
-)
-
 set(CORE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../../../core")
 
 add_library(maniav4 SHARED
@@ -22,7 +14,6 @@ add_library(maniav4 SHARED
 
 target_include_directories(maniav4 PRIVATE
     ${CORE_DIR}
-    ${ANDROID_NDK}/sources/android/native_app_glue
 )
 
 target_compile_options(maniav4 PRIVATE
@@ -33,14 +24,10 @@ target_compile_options(maniav4 PRIVATE
     -Wextra
 )
 
-# Prevent linker from stripping android_main entry point
-set(CMAKE_SHARED_LINKER_FLAGS "${CMAKE_SHARED_LINKER_FLAGS} -u ANativeActivity_onCreate -Wl,--gc-sections")
+set(CMAKE_SHARED_LINKER_FLAGS "${CMAKE_SHARED_LINKER_FLAGS} -Wl,--gc-sections")
 
 target_link_libraries(maniav4
-    native_app_glue
-    GLESv3
-    EGL
+    GLESv2
     aaudio
-    android
     log
 )

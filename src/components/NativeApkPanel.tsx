@@ -5,11 +5,11 @@ const BUILD_CMDS = `# 1) Android Studio / Gradle로 바로 APK 빌드
 cd native-android
 gradle assembleRelease
 
-# 생성된 고성능 APK 위치 (v1.2.0)
+# 생성된 고성능 APK 위치 (v1.2.1)
 # native-android/app/build/outputs/apk/release/MANIA-V4-4K-portrait-release.apk`;
 
 const REPO_URL = "https://github.com/apple01234/mania-v4-android";
-const RELEASE_URL = "https://github.com/apple01234/mania-v4-android/releases/tag/v1.2.0";
+const RELEASE_URL = "https://github.com/apple01234/mania-v4-android/releases/tag/v1.2.1";
 
 const MODULES = [
   {
@@ -48,7 +48,7 @@ export default function NativeApkPanel() {
       <div className="p-3.5 rounded-xl bg-emerald-500/10 border border-emerald-500/30 space-y-2">
         <div className="flex items-center gap-2 text-emerald-300 font-bold text-xs">
           <CheckCircle2 className="w-4 h-4 shrink-0" aria-hidden="true" />
-          <span>C++20 Android APK v1.2.0 (.osu/.osz 불러오기 · 서클 노트)</span>
+          <span>C++20 Android APK v1.2.1 (화면 호환성 수정 · 불러오기 · 서클 노트)</span>
         </div>
         <p className="text-xs text-slate-300 leading-relaxed">
           상단 <strong className="text-white" translate="no">LOAD</strong> 버튼으로 폰의{" "}
