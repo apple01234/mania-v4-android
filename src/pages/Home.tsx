@@ -15,6 +15,7 @@ import {
   CheckCircle2,
   Sparkles,
   Smartphone,
+  X,
 } from "lucide-react";
 import { BUILTIN_CHARTS } from "../mania/builtinCharts";
 import { parseImportedFiles } from "../mania/osuParser";
@@ -122,6 +123,7 @@ export default function Home() {
   const [importStatus, setImportStatus] = useState<{ kind: "ok" | "err"; text: string } | null>(null);
   const [dragOver, setDragOver] = useState(false);
   const [previewFlashLane, setPreviewFlashLane] = useState<number | null>(null);
+  const [mobileSettingsOpen, setMobileSettingsOpen] = useState(false);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -145,6 +147,14 @@ export default function Home() {
     },
     [setSearchParams]
   );
+
+  const openSettingsQuick = useCallback(() => {
+    if (typeof window !== "undefined" && window.innerWidth < 1024) {
+      setMobileSettingsOpen(true);
+    } else {
+      setSideTab("settings");
+    }
+  }, [setSideTab]);
 
   useEffect(() => {
     try {
@@ -230,6 +240,215 @@ export default function Home() {
   };
 
   const isPlayingOnMobile = mode === "playing";
+
+  const renderSettingsContent = (idPrefix: string) => (
+    <div className="space-y-4 text-xs">
+      <div className="space-y-1.5">
+        <div className="flex justify-between">
+          <label htmlFor={`${idPrefix}-scroll-speed`} className="font-bold text-slate-200">
+            노트 스크롤 배속
+          </label>
+          <span className="font-display font-bold text-sky-300 tabular-nums">
+            {settings.scrollSpeed}
+          </span>
+        </div>
+        <input
+          id={`${idPrefix}-scroll-speed`}
+          name="scrollSpeed"
+          type="range"
+          min={12}
+          max={36}
+          step={1}
+          value={settings.scrollSpeed}
+          onChange={(e) => updateSetting("scrollSpeed", Number(e.target.value))}
+          className="w-full accent-sky-400"
+        />
+        <div className="flex justify-between text-[10px] text-slate-500">
+          <span>느림 (12)</span>
+          <span>기본 (22)</span>
+          <span>고속 (36)</span>
+        </div>
+      </div>
+
+      <div className="space-y-1.5">
+        <div className="flex justify-between">
+          <label htmlFor={`${idPrefix}-audio-offset`} className="font-bold text-slate-200">
+            오디오 싱크 보정
+          </label>
+          <span className="font-display font-bold text-sky-300 tabular-nums">
+            {settings.audioOffsetMs >= 0 ? `+${settings.audioOffsetMs}` : settings.audioOffsetMs}
+            &nbsp;ms
+          </span>
+        </div>
+        <input
+          id={`${idPrefix}-audio-offset`}
+          name="audioOffsetMs"
+          type="range"
+          min={-150}
+          max={150}
+          step={5}
+          value={settings.audioOffsetMs}
+          onChange={(e) => updateSetting("audioOffsetMs", Number(e.target.value))}
+          className="w-full accent-sky-400"
+        />
+      </div>
+
+      <div className="space-y-1.5">
+        <div className="flex justify-between">
+          <label htmlFor={`${idPrefix}-hit-pos`} className="font-bold text-slate-200">
+            판정선 높이 (세로 화면 기준)
+          </label>
+          <span className="font-display font-bold text-sky-300 tabular-nums">
+            {settings.hitPositionPct}%
+          </span>
+        </div>
+        <input
+          id={`${idPrefix}-hit-pos`}
+          name="hitPositionPct"
+          type="range"
+          min={74}
+          max={90}
+          step={1}
+          value={settings.hitPositionPct}
+          onChange={(e) => updateSetting("hitPositionPct", Number(e.target.value))}
+          className="w-full accent-sky-400"
+        />
+      </div>
+
+      <fieldset className="space-y-1.5">
+        <legend className="font-bold text-slate-200 block">노트 모양 스킨</legend>
+        <div className="grid grid-cols-2 gap-2">
+          {(
+            [
+              { id: "circle" as const, label: "서클 노트 (원형)" },
+              { id: "bar" as const, label: "바형 노트 (직사각)" },
+            ] as const
+          ).map((shape) => {
+            const active = settings.noteShape === shape.id;
+            return (
+              <button
+                key={shape.id}
+                type="button"
+                aria-pressed={active}
+                onClick={() => updateSetting("noteShape", shape.id)}
+                className={`p-2.5 rounded-lg border flex items-center justify-center gap-2 transition-colors ${
+                  active
+                    ? "border-sky-400 bg-slate-800 text-white"
+                    : "border-slate-800 bg-slate-900/70 text-slate-400 hover:border-slate-700"
+                }`}
+              >
+                {shape.id === "circle" ? (
+                  <span
+                    aria-hidden="true"
+                    className="w-4 h-4 rounded-full border-2 border-white flex items-center justify-center"
+                    style={{ backgroundColor: theme.outer }}
+                  >
+                    <span className="w-1.5 h-1.5 rounded-full bg-white" />
+                  </span>
+                ) : (
+                  <span
+                    aria-hidden="true"
+                    className="w-6 h-2.5 rounded-xs"
+                    style={{ backgroundColor: theme.outer }}
+                  />
+                )}
+                <span className="text-[11px] font-bold">{shape.label}</span>
+              </button>
+            );
+          })}
+        </div>
+      </fieldset>
+
+      <fieldset className="space-y-1.5">
+        <legend className="font-bold text-slate-200 block">4K 노트 색상 테마</legend>
+        <div className="grid grid-cols-3 gap-2">
+          {THEME_KEYS.map((key) => {
+            const t = LANE_THEMES[key];
+            const active = settings.laneTheme === key;
+            return (
+              <button
+                key={key}
+                type="button"
+                aria-pressed={active}
+                onClick={() => updateSetting("laneTheme", key)}
+                className={`p-2 rounded-lg border text-center transition-colors ${
+                  active
+                    ? "border-sky-400 bg-slate-800 text-white"
+                    : "border-slate-800 bg-slate-900/70 text-slate-400 hover:border-slate-700"
+                }`}
+              >
+                <div className="flex justify-center gap-1 mb-1.5" aria-hidden="true">
+                  <span className="w-3 h-2 rounded-xs" style={{ backgroundColor: t.outer }} />
+                  <span className="w-3 h-2 rounded-xs" style={{ backgroundColor: t.inner }} />
+                  <span className="w-3 h-2 rounded-xs" style={{ backgroundColor: t.inner }} />
+                  <span className="w-3 h-2 rounded-xs" style={{ backgroundColor: t.outer }} />
+                </div>
+                <span className="text-[11px] font-semibold">{t.label}</span>
+              </button>
+            );
+          })}
+        </div>
+      </fieldset>
+
+      <div className="grid grid-cols-2 gap-3 pt-1">
+        <div className="space-y-1">
+          <label htmlFor={`${idPrefix}-bgm-vol`} className="text-[11px] text-slate-300 flex items-center gap-1">
+            <Volume2 className="w-3.5 h-3.5 text-sky-400" aria-hidden="true" /> BGM{" "}
+            <span className="tabular-nums">{Math.round(settings.bgmVolume * 100)}%</span>
+          </label>
+          <input
+            id={`${idPrefix}-bgm-vol`}
+            name="bgmVolume"
+            type="range"
+            min={0}
+            max={1}
+            step={0.05}
+            value={settings.bgmVolume}
+            onChange={(e) => updateSetting("bgmVolume", Number(e.target.value))}
+            className="w-full accent-sky-400"
+          />
+        </div>
+        <div className="space-y-1">
+          <label htmlFor={`${idPrefix}-sfx-vol`} className="text-[11px] text-slate-300 flex items-center gap-1">
+            <Volume2 className="w-3.5 h-3.5 text-rose-400" aria-hidden="true" /> 타격음{" "}
+            <span className="tabular-nums">{Math.round(settings.hitsoundVolume * 100)}%</span>
+          </label>
+          <input
+            id={`${idPrefix}-sfx-vol`}
+            name="hitsoundVolume"
+            type="range"
+            min={0}
+            max={1}
+            step={0.05}
+            value={settings.hitsoundVolume}
+            onChange={(e) => updateSetting("hitsoundVolume", Number(e.target.value))}
+            className="w-full accent-rose-400"
+          />
+        </div>
+      </div>
+
+      <div className="space-y-2 pt-1">
+        {TOGGLE_OPTIONS.map((opt) => (
+          <label
+            key={opt.key}
+            className="flex items-center justify-between gap-3 p-2.5 rounded-xl bg-slate-900/70 border border-slate-800 hover:border-slate-700 transition-colors cursor-pointer"
+          >
+            <div>
+              <p className="font-bold text-slate-200">{opt.label}</p>
+              <p className="text-[11px] text-slate-400">{opt.desc}</p>
+            </div>
+            <input
+              type="checkbox"
+              name={opt.key}
+              checked={settings[opt.key]}
+              onChange={(e) => updateSetting(opt.key, e.target.checked)}
+              className="w-4 h-4 accent-sky-400 shrink-0"
+            />
+          </label>
+        ))}
+      </div>
+    </div>
+  );
 
   return (
     <main
@@ -319,13 +538,24 @@ export default function Home() {
                 </div>
                 <h1 className="text-sm font-extrabold text-white truncate mt-0.5">{currentChart.title}</h1>
               </div>
-              <div className="text-right tabular-nums shrink-0" translate="no">
-                <p className="font-display text-xs font-bold text-amber-300">
-                  ★ {currentChart.stars.toFixed(1)}
-                </p>
-                <p className="text-[11px] text-slate-400">
-                  {currentChart.bpm}&nbsp;BPM · OD&nbsp;{currentChart.od}
-                </p>
+              <div className="flex items-center gap-2 shrink-0">
+                <div className="text-right tabular-nums" translate="no">
+                  <p className="font-display text-xs font-bold text-amber-300">
+                    ★ {currentChart.stars.toFixed(1)}
+                  </p>
+                  <p className="text-[11px] text-slate-400">
+                    {currentChart.bpm}&nbsp;BPM · OD&nbsp;{currentChart.od}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={openSettingsQuick}
+                  aria-label="플레이 설정 열기"
+                  className="px-2.5 py-2 rounded-lg bg-slate-800/95 border border-sky-400/50 text-sky-200 hover:bg-slate-700 active:scale-95 transition-all inline-flex items-center gap-1 text-xs font-bold"
+                >
+                  <Sliders className="w-3.5 h-3.5 text-sky-400" aria-hidden="true" />
+                  <span>설정</span>
+                </button>
               </div>
             </header>
 
@@ -459,7 +689,15 @@ export default function Home() {
                   </button>
 
                   <div className="flex flex-wrap items-center justify-center gap-1.5 text-[11px] text-slate-300">
-                    <span className="px-2 py-0.5 rounded bg-slate-900/85 border border-slate-700/70 tabular-nums">
+                    <button
+                      type="button"
+                      onClick={openSettingsQuick}
+                      className="px-2.5 py-1 rounded bg-slate-900/95 border border-sky-400/60 text-sky-200 hover:bg-slate-800 transition-colors inline-flex items-center gap-1 font-bold"
+                    >
+                      <Sliders className="w-3 h-3 text-sky-400" aria-hidden="true" />
+                      <span>설정창</span>
+                    </button>
+                    <span className="px-2 py-1 rounded bg-slate-900/85 border border-slate-700/70 tabular-nums">
                       배속 {settings.scrollSpeed}
                     </span>
                     <button
@@ -467,13 +705,10 @@ export default function Home() {
                       onClick={() =>
                         updateSetting("noteShape", settings.noteShape === "circle" ? "bar" : "circle")
                       }
-                      className="px-2 py-0.5 rounded bg-slate-900/90 border border-sky-400/50 text-sky-200 hover:bg-slate-800 transition-colors"
+                      className="px-2 py-1 rounded bg-slate-900/90 border border-slate-700/80 text-slate-200 hover:bg-slate-800 transition-colors"
                     >
                       {settings.noteShape === "circle" ? "서클 노트" : "바형 노트"}
                     </button>
-                    <span className="px-2 py-0.5 rounded bg-slate-900/85 border border-slate-700/70">
-                      {settings.upscroll ? "업스크롤" : "다운스크롤"}
-                    </span>
                   </div>
                 </div>
               </div>
@@ -746,214 +981,7 @@ export default function Home() {
             </>
           ) : null}
 
-          {sideTab === "settings" ? (
-            <div className="space-y-4 text-xs">
-              <div className="space-y-1.5">
-                <div className="flex justify-between">
-                  <label htmlFor="scroll-speed" className="font-bold text-slate-200">
-                    노트 스크롤 배속
-                  </label>
-                  <span className="font-display font-bold text-sky-300 tabular-nums">
-                    {settings.scrollSpeed}
-                  </span>
-                </div>
-                <input
-                  id="scroll-speed"
-                  name="scrollSpeed"
-                  type="range"
-                  min={12}
-                  max={36}
-                  step={1}
-                  value={settings.scrollSpeed}
-                  onChange={(e) => updateSetting("scrollSpeed", Number(e.target.value))}
-                  className="w-full accent-sky-400"
-                />
-                <div className="flex justify-between text-[10px] text-slate-500">
-                  <span>느림 (12)</span>
-                  <span>기본 (22)</span>
-                  <span>고속 (36)</span>
-                </div>
-              </div>
-
-              <div className="space-y-1.5">
-                <div className="flex justify-between">
-                  <label htmlFor="audio-offset" className="font-bold text-slate-200">
-                    오디오 싱크 보정
-                  </label>
-                  <span className="font-display font-bold text-sky-300 tabular-nums">
-                    {settings.audioOffsetMs >= 0 ? `+${settings.audioOffsetMs}` : settings.audioOffsetMs}
-                    &nbsp;ms
-                  </span>
-                </div>
-                <input
-                  id="audio-offset"
-                  name="audioOffsetMs"
-                  type="range"
-                  min={-150}
-                  max={150}
-                  step={5}
-                  value={settings.audioOffsetMs}
-                  onChange={(e) => updateSetting("audioOffsetMs", Number(e.target.value))}
-                  className="w-full accent-sky-400"
-                />
-              </div>
-
-              <div className="space-y-1.5">
-                <div className="flex justify-between">
-                  <label htmlFor="hit-pos" className="font-bold text-slate-200">
-                    판정선 높이 (세로 화면 기준)
-                  </label>
-                  <span className="font-display font-bold text-sky-300 tabular-nums">
-                    {settings.hitPositionPct}%
-                  </span>
-                </div>
-                <input
-                  id="hit-pos"
-                  name="hitPositionPct"
-                  type="range"
-                  min={74}
-                  max={90}
-                  step={1}
-                  value={settings.hitPositionPct}
-                  onChange={(e) => updateSetting("hitPositionPct", Number(e.target.value))}
-                  className="w-full accent-sky-400"
-                />
-              </div>
-
-              <fieldset className="space-y-1.5">
-                <legend className="font-bold text-slate-200 block">노트 모양 스킨</legend>
-                <div className="grid grid-cols-2 gap-2">
-                  {(
-                    [
-                      { id: "circle" as const, label: "서클 노트 (원형)" },
-                      { id: "bar" as const, label: "바형 노트 (직사각)" },
-                    ] as const
-                  ).map((shape) => {
-                    const active = settings.noteShape === shape.id;
-                    return (
-                      <button
-                        key={shape.id}
-                        type="button"
-                        aria-pressed={active}
-                        onClick={() => updateSetting("noteShape", shape.id)}
-                        className={`p-2.5 rounded-lg border flex items-center justify-center gap-2 transition-colors ${
-                          active
-                            ? "border-sky-400 bg-slate-800 text-white"
-                            : "border-slate-800 bg-slate-900/70 text-slate-400 hover:border-slate-700"
-                        }`}
-                      >
-                        {shape.id === "circle" ? (
-                          <span
-                            aria-hidden="true"
-                            className="w-4 h-4 rounded-full border-2 border-white flex items-center justify-center"
-                            style={{ backgroundColor: theme.outer }}
-                          >
-                            <span className="w-1.5 h-1.5 rounded-full bg-white" />
-                          </span>
-                        ) : (
-                          <span
-                            aria-hidden="true"
-                            className="w-6 h-2.5 rounded-xs"
-                            style={{ backgroundColor: theme.outer }}
-                          />
-                        )}
-                        <span className="text-[11px] font-bold">{shape.label}</span>
-                      </button>
-                    );
-                  })}
-                </div>
-              </fieldset>
-
-              <fieldset className="space-y-1.5">
-                <legend className="font-bold text-slate-200 block">4K 노트 색상 테마</legend>
-                <div className="grid grid-cols-3 gap-2">
-                  {THEME_KEYS.map((key) => {
-                    const t = LANE_THEMES[key];
-                    const active = settings.laneTheme === key;
-                    return (
-                      <button
-                        key={key}
-                        type="button"
-                        aria-pressed={active}
-                        onClick={() => updateSetting("laneTheme", key)}
-                        className={`p-2 rounded-lg border text-center transition-colors ${
-                          active
-                            ? "border-sky-400 bg-slate-800 text-white"
-                            : "border-slate-800 bg-slate-900/70 text-slate-400 hover:border-slate-700"
-                        }`}
-                      >
-                        <div className="flex justify-center gap-1 mb-1.5" aria-hidden="true">
-                          <span className="w-3 h-2 rounded-xs" style={{ backgroundColor: t.outer }} />
-                          <span className="w-3 h-2 rounded-xs" style={{ backgroundColor: t.inner }} />
-                          <span className="w-3 h-2 rounded-xs" style={{ backgroundColor: t.inner }} />
-                          <span className="w-3 h-2 rounded-xs" style={{ backgroundColor: t.outer }} />
-                        </div>
-                        <span className="text-[11px] font-semibold">{t.label}</span>
-                      </button>
-                    );
-                  })}
-                </div>
-              </fieldset>
-
-              <div className="grid grid-cols-2 gap-3 pt-1">
-                <div className="space-y-1">
-                  <label htmlFor="bgm-vol" className="text-[11px] text-slate-300 flex items-center gap-1">
-                    <Volume2 className="w-3.5 h-3.5 text-sky-400" aria-hidden="true" /> BGM{" "}
-                    <span className="tabular-nums">{Math.round(settings.bgmVolume * 100)}%</span>
-                  </label>
-                  <input
-                    id="bgm-vol"
-                    name="bgmVolume"
-                    type="range"
-                    min={0}
-                    max={1}
-                    step={0.05}
-                    value={settings.bgmVolume}
-                    onChange={(e) => updateSetting("bgmVolume", Number(e.target.value))}
-                    className="w-full accent-sky-400"
-                  />
-                </div>
-                <div className="space-y-1">
-                  <label htmlFor="sfx-vol" className="text-[11px] text-slate-300 flex items-center gap-1">
-                    <Volume2 className="w-3.5 h-3.5 text-rose-400" aria-hidden="true" /> 타격음{" "}
-                    <span className="tabular-nums">{Math.round(settings.hitsoundVolume * 100)}%</span>
-                  </label>
-                  <input
-                    id="sfx-vol"
-                    name="hitsoundVolume"
-                    type="range"
-                    min={0}
-                    max={1}
-                    step={0.05}
-                    value={settings.hitsoundVolume}
-                    onChange={(e) => updateSetting("hitsoundVolume", Number(e.target.value))}
-                    className="w-full accent-rose-400"
-                  />
-                </div>
-              </div>
-
-              <div className="space-y-2 pt-1">
-                {TOGGLE_OPTIONS.map((opt) => (
-                  <label
-                    key={opt.key}
-                    className="flex items-center justify-between gap-3 p-2.5 rounded-xl bg-slate-900/70 border border-slate-800 hover:border-slate-700 transition-colors cursor-pointer"
-                  >
-                    <div>
-                      <p className="font-bold text-slate-200">{opt.label}</p>
-                      <p className="text-[11px] text-slate-400 mt-0.5">{opt.desc}</p>
-                    </div>
-                    <input
-                      type="checkbox"
-                      name={opt.key}
-                      checked={settings[opt.key]}
-                      onChange={(e) => updateSetting(opt.key, e.target.checked)}
-                      className="w-4 h-4 accent-sky-400 shrink-0"
-                    />
-                  </label>
-                ))}
-              </div>
-            </div>
-          ) : null}
+          {sideTab === "settings" ? renderSettingsContent("desk") : null}
 
           {sideTab === "apk" ? (
             <Suspense
@@ -968,6 +996,42 @@ export default function Home() {
           ) : null}
         </div>
       </aside>
+
+      {/* Mobile Portrait Quick Settings Sheet */}
+      {mobileSettingsOpen ? (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="mobile-settings-title"
+          className="fixed inset-0 z-50 lg:hidden bg-[#04060E]/80 backdrop-blur-xs flex items-end justify-center p-2"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setMobileSettingsOpen(false);
+          }}
+        >
+          <div className="w-full max-w-[430px] max-h-[84dvh] bg-[#0F1426] border border-slate-700/90 rounded-2xl flex flex-col overflow-hidden shadow-[0_-12px_48px_rgba(0,0,0,0.65)]">
+            <div className="px-4 py-3 border-b border-slate-800 bg-[#0B0F1F] flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <Sliders className="w-4 h-4 text-sky-400" aria-hidden="true" />
+                <h2 id="mobile-settings-title" className="text-sm font-extrabold text-white">
+                  플레이 설정
+                </h2>
+              </div>
+              <button
+                type="button"
+                onClick={() => setMobileSettingsOpen(false)}
+                aria-label="설정창 닫기"
+                className="px-2.5 py-1.5 rounded-lg bg-slate-800 border border-slate-700 text-xs font-bold text-slate-200 hover:bg-slate-700 inline-flex items-center gap-1"
+              >
+                <X className="w-3.5 h-3.5" aria-hidden="true" />
+                <span>닫기</span>
+              </button>
+            </div>
+            <div className="p-4 overflow-y-auto overscroll-contain flex-1">
+              {renderSettingsContent("mob")}
+            </div>
+          </div>
+        </div>
+      ) : null}
     </main>
   );
 }

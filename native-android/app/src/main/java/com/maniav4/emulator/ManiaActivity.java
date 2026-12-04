@@ -3,7 +3,12 @@ package com.maniav4.emulator;
 import android.app.Activity;
 import android.content.Context;
 import android.content.Intent;
+import android.content.SharedPreferences;
+import android.content.res.ColorStateList;
 import android.database.Cursor;
+import android.graphics.Color;
+import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
 import android.media.MediaCodec;
 import android.media.MediaExtractor;
 import android.media.MediaFormat;
@@ -14,11 +19,20 @@ import android.os.Bundle;
 import android.os.SystemClock;
 import android.provider.OpenableColumns;
 import android.util.Log;
+import android.util.TypedValue;
 import android.view.DisplayCutout;
+import android.view.Gravity;
 import android.view.MotionEvent;
 import android.view.View;
-import android.view.WindowInsets;
+import android.view.ViewGroup;
 import android.view.WindowManager;
+import android.widget.Button;
+import android.widget.FrameLayout;
+import android.widget.LinearLayout;
+import android.widget.ScrollView;
+import android.widget.SeekBar;
+import android.widget.Switch;
+import android.widget.TextView;
 import android.widget.Toast;
 
 import java.io.ByteArrayOutputStream;
@@ -47,6 +61,17 @@ public class ManiaActivity extends Activity {
     private static final String TAG = "MANIA_V4";
     private static final int REQ_OPEN_BEATMAP = 4041;
     private static final int MAX_PCM_SHORTS = 30_000_000;
+    private static final String PREFS_NAME = "mania_v4_settings_v1";
+
+    private static final String KEY_SCROLL_SPEED = "scroll_speed";
+    private static final String KEY_AUDIO_OFFSET = "audio_offset_ms";
+    private static final String KEY_HIT_POS = "hit_position_pct";
+    private static final String KEY_CIRCLE_NOTES = "circle_notes";
+    private static final String KEY_UPSCROLL = "upscroll";
+    private static final String KEY_LANE_THEME = "lane_theme";
+    private static final String KEY_AUTO_PLAY = "auto_play";
+    private static final String KEY_BGM_VOL = "bgm_vol";
+    private static final String KEY_SFX_VOL = "sfx_vol";
 
     static {
         System.loadLibrary("maniav4");
@@ -54,6 +79,39 @@ public class ManiaActivity extends Activity {
 
     private final ExecutorService importExecutor = Executors.newSingleThreadExecutor();
     private ManiaGLView glView;
+    private LinearLayout topBar;
+    private FrameLayout settingsOverlay;
+    private LinearLayout trackListContainer;
+
+    // Settings UI widgets for live sync & reset
+    private SeekBar speedSeek;
+    private TextView speedValText;
+    private SeekBar offsetSeek;
+    private TextView offsetValText;
+    private SeekBar hitPosSeek;
+    private TextView hitPosValText;
+    private Button shapeCircleBtn;
+    private Button shapeBarBtn;
+    private final Button[] themeBtns = new Button[3];
+    private SeekBar bgmSeek;
+    private TextView bgmValText;
+    private SeekBar sfxSeek;
+    private TextView sfxValText;
+    private Switch upscrollSwitch;
+    private Switch autoPlaySwitch;
+
+    // Persisted settings state
+    private int scrollSpeed = 23;
+    private int audioOffsetMs = 0;
+    private int hitPosPct = 82;
+    private boolean circleNotes = true;
+    private boolean upscroll = false;
+    private int laneTheme = 0;
+    private boolean autoPlay = false;
+    private int bgmVolPct = 85;
+    private int sfxVolPct = 90;
+    private boolean settingsVisible = false;
+    private boolean syncingUi = false;
 
     private static native boolean nativeInitGL();
     private static native void nativeResize(int width, int height);
@@ -62,6 +120,22 @@ public class ManiaActivity extends Activity {
     private static native int nativeOnTouch(int action, int pointerId, float x, float y, float ageMs);
     private static native void nativeOnPause();
     private static native void nativeOnResume();
+    private static native void nativeSetPaused(boolean paused);
+    private static native void nativeApplySettings(
+            int scrollSpeed,
+            int audioOffsetMs,
+            int hitPosPct,
+            boolean circleNotes,
+            boolean upscroll,
+            int laneTheme,
+            boolean autoPlay,
+            float bgmVol,
+            float sfxVol
+    );
+    private static native void nativeRestartTrack();
+    private static native void nativeSelectTrack(int index);
+    private static native int nativeGetCurrentTrackIndex();
+    private static native String[] nativeGetTrackTitles();
     private static native int nativeOnBeatmapImported(
             String[] osuTexts,
             short[] pcmInterleaved,
@@ -81,11 +155,38 @@ public class ManiaActivity extends Activity {
             getWindow().setAttributes(lp);
         }
 
+        loadSavedSettings();
+        applyCurrentSettingsToNative();
+
+        FrameLayout root = new FrameLayout(this);
+        root.setBackgroundColor(Color.parseColor("#060914"));
+
         glView = new ManiaGLView(this);
-        setContentView(glView);
+        root.addView(glView, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+        ));
+
+        topBar = buildTopHudBar();
+        FrameLayout.LayoutParams topLp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP | Gravity.START
+        );
+        topLp.setMargins(dp(8), dp(8), dp(8), 0);
+        root.addView(topBar, topLp);
+
+        settingsOverlay = buildSettingsOverlay();
+        settingsOverlay.setVisibility(View.GONE);
+        root.addView(settingsOverlay, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+        ));
+
+        setContentView(root);
         applyImmersiveMode();
 
-        glView.setOnApplyWindowInsetsListener((v, insets) -> {
+        root.setOnApplyWindowInsetsListener((v, insets) -> {
             float topInset = 0f;
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                 DisplayCutout cutout = insets.getDisplayCutout();
@@ -94,6 +195,9 @@ public class ManiaActivity extends Activity {
                 }
             }
             nativeSetTopInset(topInset);
+            FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) topBar.getLayoutParams();
+            lp.topMargin = Math.round(topInset) + dp(8);
+            topBar.setLayoutParams(lp);
             return insets;
         });
 
@@ -101,6 +205,674 @@ public class ManiaActivity extends Activity {
         if (intent != null && intent.getData() != null) {
             handleBeatmapUri(intent.getData());
         }
+    }
+
+    private int dp(int value) {
+        return Math.round(TypedValue.applyDimension(
+                TypedValue.COMPLEX_UNIT_DIP, value, getResources().getDisplayMetrics()));
+    }
+
+    private GradientDrawable makePillBg(int fillColor, int strokeColor, int radiusDp, int strokeDp) {
+        GradientDrawable d = new GradientDrawable();
+        d.setColor(fillColor);
+        d.setCornerRadius(dp(radiusDp));
+        if (strokeDp > 0) {
+            d.setStroke(dp(strokeDp), strokeColor);
+        }
+        return d;
+    }
+
+    private Button makeHudButton(String label, int fillColor, int strokeColor, int textColor) {
+        Button b = new Button(this);
+        b.setText(label);
+        b.setAllCaps(false);
+        b.setTextColor(textColor);
+        b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+        b.setTypeface(Typeface.DEFAULT_BOLD);
+        b.setIncludeFontPadding(false);
+        b.setMinHeight(0);
+        b.setMinimumHeight(0);
+        b.setMinWidth(0);
+        b.setMinimumWidth(0);
+        b.setPadding(dp(11), dp(7), dp(11), dp(7));
+        b.setBackground(makePillBg(fillColor, strokeColor, 9, 1));
+        b.setElevation(dp(3));
+        return b;
+    }
+
+    private LinearLayout buildTopHudBar() {
+        LinearLayout bar = new LinearLayout(this);
+        bar.setOrientation(LinearLayout.HORIZONTAL);
+        bar.setGravity(Gravity.CENTER_VERTICAL);
+
+        Button settingsBtn = makeHudButton(
+                "\u2699 설정",
+                Color.parseColor("#E6101B36"),
+                Color.parseColor("#38BDF8"),
+                Color.parseColor("#E0F2FE")
+        );
+        settingsBtn.setOnClickListener(v -> openSettingsOverlay());
+
+        Button loadBtn = makeHudButton(
+                "불러오기",
+                Color.parseColor("#E60F2422"),
+                Color.parseColor("#34D399"),
+                Color.parseColor("#D1FAE5")
+        );
+        loadBtn.setOnClickListener(v -> openBeatmapPicker());
+
+        Button restartBtn = makeHudButton(
+                "\u21BB",
+                Color.parseColor("#E6151C32"),
+                Color.parseColor("#475569"),
+                Color.parseColor("#CBD5E1")
+        );
+        restartBtn.setOnClickListener(v -> {
+            nativeRestartTrack();
+            showToast("처음부터 다시 시작해요.");
+        });
+
+        LinearLayout.LayoutParams lp1 = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp1.rightMargin = dp(6);
+        bar.addView(settingsBtn, lp1);
+
+        LinearLayout.LayoutParams lp2 = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp2.rightMargin = dp(6);
+        bar.addView(loadBtn, lp2);
+
+        bar.addView(restartBtn);
+        return bar;
+    }
+
+    private FrameLayout buildSettingsOverlay() {
+        FrameLayout backdrop = new FrameLayout(this);
+        backdrop.setBackgroundColor(Color.parseColor("#C804060E"));
+        backdrop.setClickable(true);
+        backdrop.setFocusable(true);
+        backdrop.setOnClickListener(v -> closeSettingsOverlay());
+
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setBackground(makePillBg(
+                Color.parseColor("#FA0F1426"),
+                Color.parseColor("#334155"),
+                18,
+                1
+        ));
+        card.setClickable(true);
+
+        // Header
+        LinearLayout header = new LinearLayout(this);
+        header.setOrientation(LinearLayout.HORIZONTAL);
+        header.setGravity(Gravity.CENTER_VERTICAL);
+        header.setPadding(dp(16), dp(14), dp(14), dp(12));
+        header.setBackground(makePillBg(Color.parseColor("#FF0B0F1F"), 0, 16, 0));
+
+        TextView title = new TextView(this);
+        title.setText("\u2699 플레이 설정");
+        title.setTextColor(Color.WHITE);
+        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f);
+        title.setTypeface(Typeface.DEFAULT_BOLD);
+        LinearLayout.LayoutParams titleLp = new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        header.addView(title, titleLp);
+
+        Button closeBtn = makeHudButton(
+                "계속하기",
+                Color.parseColor("#38BDF8"),
+                Color.parseColor("#7DD3FC"),
+                Color.parseColor("#06101F")
+        );
+        closeBtn.setOnClickListener(v -> closeSettingsOverlay());
+        header.addView(closeBtn);
+        card.addView(header);
+
+        // Scrollable Body
+        ScrollView scroll = new ScrollView(this);
+        scroll.setVerticalScrollBarEnabled(true);
+        LinearLayout body = new LinearLayout(this);
+        body.setOrientation(LinearLayout.VERTICAL);
+        body.setPadding(dp(16), dp(12), dp(16), dp(18));
+
+        // 1. Track selector & Import
+        body.addView(makeSectionLabel("곡 / 채보 선택"));
+        trackListContainer = new LinearLayout(this);
+        trackListContainer.setOrientation(LinearLayout.VERTICAL);
+        body.addView(trackListContainer);
+
+        LinearLayout trackActions = new LinearLayout(this);
+        trackActions.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams taLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        taLp.topMargin = dp(6);
+        taLp.bottomMargin = dp(14);
+
+        Button importBtn = makeActionBtn("+ .osu / .osz 불러오기",
+                Color.parseColor("#112C27"), Color.parseColor("#34D399"), Color.parseColor("#A7F3D0"));
+        importBtn.setOnClickListener(v -> {
+            closeSettingsOverlay();
+            openBeatmapPicker();
+        });
+        LinearLayout.LayoutParams btnHalf1 = new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.35f);
+        btnHalf1.rightMargin = dp(8);
+        trackActions.addView(importBtn, btnHalf1);
+
+        Button restartBtn = makeActionBtn("처음부터 다시",
+                Color.parseColor("#1E293B"), Color.parseColor("#475569"), Color.parseColor("#E2E8F0"));
+        restartBtn.setOnClickListener(v -> {
+            nativeRestartTrack();
+            closeSettingsOverlay();
+        });
+        LinearLayout.LayoutParams btnHalf2 = new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        trackActions.addView(restartBtn, btnHalf2);
+        body.addView(trackActions, taLp);
+
+        // 2. Scroll Speed (12..36)
+        speedValText = new TextView(this);
+        body.addView(makeSliderHeader("노트 스크롤 배속", speedValText));
+        speedSeek = makeStyledSeekBar(24);
+        speedSeek.setOnSeekBarChangeListener(new SimpleSeekListener() {
+            @Override
+            public void onProgressChanged(SeekBar seekBar, int progress, boolean fromUser) {
+                if (syncingUi) return;
+                scrollSpeed = 12 + progress;
+                updateSettingsValuesUI();
+                persistAndApplySettings();
+            }
+        });
+        body.addView(speedSeek, makeSliderLp());
+
+        // 3. Audio Offset (-150..+150 ms, step 5 -> 0..60)
+        offsetValText = new TextView(this);
+        body.addView(makeSliderHeader("오디오 싱크 보정", offsetValText));
+        offsetSeek = makeStyledSeekBar(60);
+        offsetSeek.setOnSeekBarChangeListener(new SimpleSeekListener() {
+            @Override
+            public void onProgressChanged(SeekBar seekBar, int progress, boolean fromUser) {
+                if (syncingUi) return;
+                audioOffsetMs = (progress - 30) * 5;
+                updateSettingsValuesUI();
+                persistAndApplySettings();
+            }
+        });
+        body.addView(offsetSeek, makeSliderLpTight());
+
+        LinearLayout offsetQuickRow = new LinearLayout(this);
+        offsetQuickRow.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams oqLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        oqLp.bottomMargin = dp(12);
+        addOffsetQuickBtn(offsetQuickRow, "-10 ms", -10, true);
+        addOffsetQuickBtn(offsetQuickRow, "-5 ms", -5, true);
+        addOffsetQuickBtn(offsetQuickRow, "0 ms", 0, true);
+        addOffsetQuickBtn(offsetQuickRow, "+5 ms", 5, true);
+        addOffsetQuickBtn(offsetQuickRow, "+10 ms", 10, false);
+        body.addView(offsetQuickRow, oqLp);
+
+        // 4. Hit Line Position (70%..88% -> 0..18)
+        hitPosValText = new TextView(this);
+        body.addView(makeSliderHeader("판정선 높이 (세로 화면)", hitPosValText));
+        hitPosSeek = makeStyledSeekBar(18);
+        hitPosSeek.setOnSeekBarChangeListener(new SimpleSeekListener() {
+            @Override
+            public void onProgressChanged(SeekBar seekBar, int progress, boolean fromUser) {
+                if (syncingUi) return;
+                hitPosPct = 70 + progress;
+                updateSettingsValuesUI();
+                persistAndApplySettings();
+            }
+        });
+        body.addView(hitPosSeek, makeSliderLp());
+
+        // 5. Note Shape Skin
+        body.addView(makeSectionLabel("노트 모양 스킨"));
+        LinearLayout shapeRow = new LinearLayout(this);
+        shapeRow.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams rowLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        rowLp.bottomMargin = dp(14);
+
+        shapeCircleBtn = makeChoiceBtn("서클 노트 (원형)");
+        shapeCircleBtn.setOnClickListener(v -> {
+            circleNotes = true;
+            updateSettingsValuesUI();
+            persistAndApplySettings();
+        });
+        shapeBarBtn = makeChoiceBtn("바형 노트 (직사각)");
+        shapeBarBtn.setOnClickListener(v -> {
+            circleNotes = false;
+            updateSettingsValuesUI();
+            persistAndApplySettings();
+        });
+
+        LinearLayout.LayoutParams halfA = new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        halfA.rightMargin = dp(8);
+        shapeRow.addView(shapeCircleBtn, halfA);
+        shapeRow.addView(shapeBarBtn, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        body.addView(shapeRow, rowLp);
+
+        // 6. Lane Color Theme
+        body.addView(makeSectionLabel("4K 노트 색상 테마"));
+        LinearLayout themeRow = new LinearLayout(this);
+        themeRow.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams tRowLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        tRowLp.bottomMargin = dp(14);
+        String[] themeLabels = {"서브컬처", "클래식", "아케이드"};
+        for (int i = 0; i < 3; i++) {
+            final int idx = i;
+            Button tb = makeChoiceBtn(themeLabels[i]);
+            tb.setOnClickListener(v -> {
+                laneTheme = idx;
+                updateSettingsValuesUI();
+                persistAndApplySettings();
+            });
+            themeBtns[i] = tb;
+            LinearLayout.LayoutParams tLp = new LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            if (i < 2) tLp.rightMargin = dp(6);
+            themeRow.addView(tb, tLp);
+        }
+        body.addView(themeRow, tRowLp);
+
+        // 7. Volume controls
+        bgmValText = new TextView(this);
+        body.addView(makeSliderHeader("BGM 음량", bgmValText));
+        bgmSeek = makeStyledSeekBar(100);
+        bgmSeek.setOnSeekBarChangeListener(new SimpleSeekListener() {
+            @Override
+            public void onProgressChanged(SeekBar seekBar, int progress, boolean fromUser) {
+                if (syncingUi) return;
+                bgmVolPct = progress;
+                updateSettingsValuesUI();
+                persistAndApplySettings();
+            }
+        });
+        body.addView(bgmSeek, makeSliderLp());
+
+        sfxValText = new TextView(this);
+        body.addView(makeSliderHeader("타격음 음량", sfxValText));
+        sfxSeek = makeStyledSeekBar(100);
+        sfxSeek.setOnSeekBarChangeListener(new SimpleSeekListener() {
+            @Override
+            public void onProgressChanged(SeekBar seekBar, int progress, boolean fromUser) {
+                if (syncingUi) return;
+                sfxVolPct = progress;
+                updateSettingsValuesUI();
+                persistAndApplySettings();
+            }
+        });
+        body.addView(sfxSeek, makeSliderLp());
+
+        // 8. Switches (Upscroll & AUTO)
+        upscrollSwitch = new Switch(this);
+        body.addView(makeToggleRow("업스크롤 (아래 \u2192 위)", "판정선을 상단에 두고 노트가 위로 올라와요.", upscrollSwitch));
+        upscrollSwitch.setOnCheckedChangeListener((btn, checked) -> {
+            if (syncingUi) return;
+            upscroll = checked;
+            persistAndApplySettings();
+        });
+
+        autoPlaySwitch = new Switch(this);
+        body.addView(makeToggleRow("AUTO 자동 플레이", "엔진이 모든 노트를 완벽하게 연주해요.", autoPlaySwitch));
+        autoPlaySwitch.setOnCheckedChangeListener((btn, checked) -> {
+            if (syncingUi) return;
+            autoPlay = checked;
+            persistAndApplySettings();
+        });
+
+        // 9. Footer Reset & Resume buttons
+        LinearLayout footerRow = new LinearLayout(this);
+        footerRow.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams fLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        fLp.topMargin = dp(10);
+
+        Button resetBtn = makeActionBtn("기본값 복원",
+                Color.parseColor("#1E293B"), Color.parseColor("#475569"), Color.parseColor("#CBD5E1"));
+        resetBtn.setOnClickListener(v -> {
+            scrollSpeed = 23;
+            audioOffsetMs = 0;
+            hitPosPct = 82;
+            circleNotes = true;
+            upscroll = false;
+            laneTheme = 0;
+            autoPlay = false;
+            bgmVolPct = 85;
+            sfxVolPct = 90;
+            updateSettingsValuesUI();
+            persistAndApplySettings();
+            showToast("설정을 기본값으로 되돌렸어요.");
+        });
+        LinearLayout.LayoutParams f1 = new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        f1.rightMargin = dp(8);
+        footerRow.addView(resetBtn, f1);
+
+        Button resumeBtn = makeActionBtn("플레이로 돌아가기",
+                Color.parseColor("#38BDF8"), Color.parseColor("#7DD3FC"), Color.parseColor("#06101F"));
+        resumeBtn.setOnClickListener(v -> closeSettingsOverlay());
+        LinearLayout.LayoutParams f2 = new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.4f);
+        footerRow.addView(resumeBtn, f2);
+        body.addView(footerRow, fLp);
+
+        scroll.addView(body);
+        card.addView(scroll, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+
+        int maxCardW = Math.min(getResources().getDisplayMetrics().widthPixels - dp(24), dp(420));
+        int maxCardH = Math.round(getResources().getDisplayMetrics().heightPixels * 0.84f);
+        FrameLayout.LayoutParams cardLp = new FrameLayout.LayoutParams(maxCardW, maxCardH, Gravity.CENTER);
+        backdrop.addView(card, cardLp);
+
+        updateSettingsValuesUI();
+        return backdrop;
+    }
+
+    private void addOffsetQuickBtn(LinearLayout parent, String label, int deltaOrZero, boolean marginRight) {
+        Button b = makeHudButton(
+                label,
+                Color.parseColor("#162038"),
+                Color.parseColor("#334155"),
+                Color.parseColor("#CBD5E1")
+        );
+        b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
+        b.setPadding(dp(4), dp(6), dp(4), dp(6));
+        b.setOnClickListener(v -> {
+            if (deltaOrZero == 0) {
+                audioOffsetMs = 0;
+            } else {
+                audioOffsetMs = Math.max(-150, Math.min(150, audioOffsetMs + deltaOrZero));
+            }
+            updateSettingsValuesUI();
+            persistAndApplySettings();
+        });
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        if (marginRight) lp.rightMargin = dp(4);
+        parent.addView(b, lp);
+    }
+
+    private TextView makeSectionLabel(String text) {
+        TextView tv = new TextView(this);
+        tv.setText(text);
+        tv.setTextColor(Color.parseColor("#E2E8F0"));
+        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
+        tv.setTypeface(Typeface.DEFAULT_BOLD);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.bottomMargin = dp(6);
+        tv.setLayoutParams(lp);
+        return tv;
+    }
+
+    private LinearLayout makeSliderHeader(String label, TextView valueView) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+
+        TextView lbl = new TextView(this);
+        lbl.setText(label);
+        lbl.setTextColor(Color.parseColor("#E2E8F0"));
+        lbl.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
+        lbl.setTypeface(Typeface.DEFAULT_BOLD);
+        row.addView(lbl, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        valueView.setTextColor(Color.parseColor("#38BDF8"));
+        valueView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
+        valueView.setTypeface(Typeface.DEFAULT_BOLD);
+        row.addView(valueView);
+        return row;
+    }
+
+    private SeekBar makeStyledSeekBar(int max) {
+        SeekBar sb = new SeekBar(this);
+        sb.setMax(max);
+        ColorStateList sky = ColorStateList.valueOf(Color.parseColor("#38BDF8"));
+        sb.setProgressTintList(sky);
+        sb.setThumbTintList(sky);
+        return sb;
+    }
+
+    private LinearLayout.LayoutParams makeSliderLp() {
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.topMargin = dp(2);
+        lp.bottomMargin = dp(12);
+        return lp;
+    }
+
+    private LinearLayout.LayoutParams makeSliderLpTight() {
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.topMargin = dp(2);
+        lp.bottomMargin = dp(6);
+        return lp;
+    }
+
+    private Button makeChoiceBtn(String text) {
+        Button b = new Button(this);
+        b.setText(text);
+        b.setAllCaps(false);
+        b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+        b.setTypeface(Typeface.DEFAULT_BOLD);
+        b.setMinHeight(0);
+        b.setMinimumHeight(0);
+        b.setPadding(dp(8), dp(10), dp(8), dp(10));
+        return b;
+    }
+
+    private Button makeActionBtn(String text, int fill, int stroke, int textCol) {
+        Button b = new Button(this);
+        b.setText(text);
+        b.setAllCaps(false);
+        b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+        b.setTypeface(Typeface.DEFAULT_BOLD);
+        b.setTextColor(textCol);
+        b.setMinHeight(0);
+        b.setMinimumHeight(0);
+        b.setPadding(dp(10), dp(11), dp(10), dp(11));
+        b.setBackground(makePillBg(fill, stroke, 10, 1));
+        return b;
+    }
+
+    private LinearLayout makeToggleRow(String titleText, String descText, Switch sw) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(dp(12), dp(10), dp(12), dp(10));
+        row.setBackground(makePillBg(
+                Color.parseColor("#141B30"),
+                Color.parseColor("#28354D"),
+                12,
+                1
+        ));
+        LinearLayout.LayoutParams rLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        rLp.bottomMargin = dp(8);
+        row.setLayoutParams(rLp);
+
+        LinearLayout textCol = new LinearLayout(this);
+        textCol.setOrientation(LinearLayout.VERTICAL);
+        TextView t = new TextView(this);
+        t.setText(titleText);
+        t.setTextColor(Color.parseColor("#F1F5F9"));
+        t.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
+        t.setTypeface(Typeface.DEFAULT_BOLD);
+        textCol.addView(t);
+
+        TextView d = new TextView(this);
+        d.setText(descText);
+        d.setTextColor(Color.parseColor("#94A3B8"));
+        d.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
+        textCol.addView(d);
+
+        row.addView(textCol, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        sw.setThumbTintList(ColorStateList.valueOf(Color.parseColor("#38BDF8")));
+        sw.setTrackTintList(ColorStateList.valueOf(Color.parseColor("#334155")));
+        row.addView(sw);
+        row.setOnClickListener(v -> sw.toggle());
+        return row;
+    }
+
+    private void styleChoiceButton(Button btn, boolean active) {
+        if (active) {
+            btn.setBackground(makePillBg(
+                    Color.parseColor("#172C49"),
+                    Color.parseColor("#38BDF8"),
+                    10,
+                    2
+            ));
+            btn.setTextColor(Color.WHITE);
+        } else {
+            btn.setBackground(makePillBg(
+                    Color.parseColor("#11172A"),
+                    Color.parseColor("#293548"),
+                    10,
+                    1
+            ));
+            btn.setTextColor(Color.parseColor("#94A3B8"));
+        }
+    }
+
+    private void updateSettingsValuesUI() {
+        syncingUi = true;
+        try {
+            if (speedSeek != null) speedSeek.setProgress(Math.max(0, Math.min(24, scrollSpeed - 12)));
+            if (speedValText != null) speedValText.setText(String.valueOf(scrollSpeed));
+
+            if (offsetSeek != null) offsetSeek.setProgress(Math.max(0, Math.min(60, (audioOffsetMs / 5) + 30)));
+            if (offsetValText != null) {
+                offsetValText.setText((audioOffsetMs >= 0 ? "+" : "") + audioOffsetMs + " ms");
+            }
+
+            if (hitPosSeek != null) hitPosSeek.setProgress(Math.max(0, Math.min(18, hitPosPct - 70)));
+            if (hitPosValText != null) hitPosValText.setText(hitPosPct + "%");
+
+            if (shapeCircleBtn != null) styleChoiceButton(shapeCircleBtn, circleNotes);
+            if (shapeBarBtn != null) styleChoiceButton(shapeBarBtn, !circleNotes);
+
+            for (int i = 0; i < themeBtns.length; i++) {
+                if (themeBtns[i] != null) styleChoiceButton(themeBtns[i], laneTheme == i);
+            }
+
+            if (bgmSeek != null) bgmSeek.setProgress(Math.max(0, Math.min(100, bgmVolPct)));
+            if (bgmValText != null) bgmValText.setText(bgmVolPct + "%");
+
+            if (sfxSeek != null) sfxSeek.setProgress(Math.max(0, Math.min(100, sfxVolPct)));
+            if (sfxValText != null) sfxValText.setText(sfxVolPct + "%");
+
+            if (upscrollSwitch != null) upscrollSwitch.setChecked(upscroll);
+            if (autoPlaySwitch != null) autoPlaySwitch.setChecked(autoPlay);
+        } finally {
+            syncingUi = false;
+        }
+    }
+
+    private void refreshTrackListUI() {
+        if (trackListContainer == null) return;
+        trackListContainer.removeAllViews();
+
+        String[] titles = nativeGetTrackTitles();
+        int currentIdx = nativeGetCurrentTrackIndex();
+        if (titles == null) return;
+
+        for (int i = 0; i < titles.length; i++) {
+            final int idx = i;
+            boolean active = (i == currentIdx);
+            Button item = makeChoiceBtn(titles[i]);
+            item.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
+            item.setPadding(dp(12), dp(9), dp(12), dp(9));
+            styleChoiceButton(item, active);
+            item.setOnClickListener(v -> {
+                nativeSelectTrack(idx);
+                refreshTrackListUI();
+                showToast("선택한 채보로 변경했어요.");
+            });
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            lp.bottomMargin = dp(6);
+            trackListContainer.addView(item, lp);
+        }
+    }
+
+    private void openSettingsOverlay() {
+        settingsVisible = true;
+        nativeSetPaused(true);
+        refreshTrackListUI();
+        updateSettingsValuesUI();
+        if (settingsOverlay != null) {
+            settingsOverlay.setVisibility(View.VISIBLE);
+        }
+    }
+
+    private void closeSettingsOverlay() {
+        settingsVisible = false;
+        if (settingsOverlay != null) {
+            settingsOverlay.setVisibility(View.GONE);
+        }
+        nativeSetPaused(false);
+        applyImmersiveMode();
+    }
+
+    private void loadSavedSettings() {
+        SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
+        scrollSpeed = prefs.getInt(KEY_SCROLL_SPEED, 23);
+        audioOffsetMs = prefs.getInt(KEY_AUDIO_OFFSET, 0);
+        hitPosPct = prefs.getInt(KEY_HIT_POS, 82);
+        circleNotes = prefs.getBoolean(KEY_CIRCLE_NOTES, true);
+        upscroll = prefs.getBoolean(KEY_UPSCROLL, false);
+        laneTheme = prefs.getInt(KEY_LANE_THEME, 0);
+        autoPlay = prefs.getBoolean(KEY_AUTO_PLAY, false);
+        bgmVolPct = prefs.getInt(KEY_BGM_VOL, 85);
+        sfxVolPct = prefs.getInt(KEY_SFX_VOL, 90);
+    }
+
+    private void persistAndApplySettings() {
+        SharedPreferences.Editor ed = getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit();
+        ed.putInt(KEY_SCROLL_SPEED, scrollSpeed);
+        ed.putInt(KEY_AUDIO_OFFSET, audioOffsetMs);
+        ed.putInt(KEY_HIT_POS, hitPosPct);
+        ed.putBoolean(KEY_CIRCLE_NOTES, circleNotes);
+        ed.putBoolean(KEY_UPSCROLL, upscroll);
+        ed.putInt(KEY_LANE_THEME, laneTheme);
+        ed.putBoolean(KEY_AUTO_PLAY, autoPlay);
+        ed.putInt(KEY_BGM_VOL, bgmVolPct);
+        ed.putInt(KEY_SFX_VOL, sfxVolPct);
+        ed.apply();
+
+        applyCurrentSettingsToNative();
+    }
+
+    private void applyCurrentSettingsToNative() {
+        nativeApplySettings(
+                scrollSpeed,
+                audioOffsetMs,
+                hitPosPct,
+                circleNotes,
+                upscroll,
+                laneTheme,
+                autoPlay,
+                bgmVolPct / 100f,
+                sfxVolPct / 100f
+        );
+    }
+
+    @Override
+    @SuppressWarnings("deprecation")
+    public void onBackPressed() {
+        if (settingsVisible) {
+            closeSettingsOverlay();
+            return;
+        }
+        super.onBackPressed();
     }
 
     @Override
@@ -151,7 +923,15 @@ public class ManiaActivity extends Activity {
         );
     }
 
-    /** Custom GLSurfaceView with 4x MSAA -> 2x MSAA -> RGBA8888 fallback and hardware touch timestamps. */
+    private abstract static class SimpleSeekListener implements SeekBar.OnSeekBarChangeListener {
+        @Override
+        public void onStartTrackingTouch(SeekBar seekBar) {}
+
+        @Override
+        public void onStopTrackingTouch(SeekBar seekBar) {}
+    }
+
+    /** Custom GLSurfaceView with safe EGL config fallback and hardware touch timestamps. */
     private final class ManiaGLView extends GLSurfaceView {
         ManiaGLView(Context context) {
             super(context);
@@ -166,6 +946,8 @@ public class ManiaActivity extends Activity {
 
         @Override
         public boolean onTouchEvent(MotionEvent event) {
+            if (settingsVisible) return true;
+
             final int action = event.getActionMasked();
             final float ageMs = Math.max(0f, (float) (SystemClock.uptimeMillis() - event.getEventTime()));
 
@@ -182,10 +964,7 @@ public class ManiaActivity extends Activity {
                     || action == MotionEvent.ACTION_POINTER_UP) {
                 final int idx = event.getActionIndex();
                 final int ptrId = event.getPointerId(idx);
-                final int cmd = nativeOnTouch(action, ptrId, event.getX(idx), event.getY(idx), ageMs);
-                if (cmd == 1) {
-                    openBeatmapPicker();
-                }
+                nativeOnTouch(action, ptrId, event.getX(idx), event.getY(idx), ageMs);
                 return true;
             }
             return true;
@@ -198,6 +977,8 @@ public class ManiaActivity extends Activity {
             boolean ok = nativeInitGL();
             if (!ok) {
                 showToast("그래픽 초기화에 실패했어요.");
+            } else {
+                applyCurrentSettingsToNative();
             }
         }
 
@@ -212,14 +993,13 @@ public class ManiaActivity extends Activity {
         }
     }
 
-    /** Safe EGLConfigChooser: standard RGBA/RGB888 -> RGB565 -> minimal ES2 (avoids OEM window-MSAA black screens). */
+    /** Safe EGLConfigChooser: standard RGB888 -> RGBA8888 -> RGB565 -> minimal ES2. */
     private static final class FallbackMsaaConfigChooser implements GLSurfaceView.EGLConfigChooser {
         private static final int EGL_OPENGL_ES2_BIT = 4;
 
         @Override
         public EGLConfig chooseConfig(EGL10 egl, EGLDisplay display) {
             int[][] candidates = new int[][]{
-                    // 1. Standard opaque RGB888 (matches SurfaceView default opaque format cleanly)
                     {
                             EGL10.EGL_RENDERABLE_TYPE, EGL_OPENGL_ES2_BIT,
                             EGL10.EGL_SURFACE_TYPE, EGL10.EGL_WINDOW_BIT,
@@ -230,7 +1010,6 @@ public class ManiaActivity extends Activity {
                             EGL10.EGL_STENCIL_SIZE, 0,
                             EGL10.EGL_NONE
                     },
-                    // 2. Standard RGBA8888
                     {
                             EGL10.EGL_RENDERABLE_TYPE, EGL_OPENGL_ES2_BIT,
                             EGL10.EGL_SURFACE_TYPE, EGL10.EGL_WINDOW_BIT,
@@ -240,7 +1019,6 @@ public class ManiaActivity extends Activity {
                             EGL10.EGL_ALPHA_SIZE, 8,
                             EGL10.EGL_NONE
                     },
-                    // 3. Universal RGB565 fallback
                     {
                             EGL10.EGL_RENDERABLE_TYPE, EGL_OPENGL_ES2_BIT,
                             EGL10.EGL_SURFACE_TYPE, EGL10.EGL_WINDOW_BIT,
@@ -249,7 +1027,6 @@ public class ManiaActivity extends Activity {
                             EGL10.EGL_BLUE_SIZE, 5,
                             EGL10.EGL_NONE
                     },
-                    // 4. Minimal OpenGL ES 2.0 fallback
                     {
                             EGL10.EGL_RENDERABLE_TYPE, EGL_OPENGL_ES2_BIT,
                             EGL10.EGL_NONE

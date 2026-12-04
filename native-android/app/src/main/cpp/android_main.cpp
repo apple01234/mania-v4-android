@@ -28,7 +28,6 @@ namespace {
 
 constexpr float kTwoPi = 6.28318530717958647692f;
 
-// Android MotionEvent masked action constants
 constexpr int kActionDown = 0;
 constexpr int kActionUp = 1;
 constexpr int kActionCancel = 3;
@@ -45,9 +44,8 @@ inline float midi_to_freq(int midi) noexcept {
     return 440.0f * std::pow(2.0f, static_cast<float>(midi - 69) / 12.0f);
 }
 
-// --- Thread-safe Import Mailbox (Java worker thread -> GL render thread) ---
 struct ImportedPcmData {
-    std::vector<float> stereo_samples; // interleaved L,R floats
+    std::vector<float> stereo_samples;
     int sample_rate = 48000;
 };
 
@@ -60,7 +58,6 @@ struct PendingBeatmapImport {
 std::mutex g_import_mutex;
 PendingBeatmapImport g_pending_import;
 
-// --- Ultra-Low-Latency Stereo AAudio Engine (Imported PCM + Procedural Synth + 8-Voice Hitsounds) ---
 struct HitTriggerMsg {
     uint8_t lane = 0;
     uint8_t is_release = 0;
@@ -75,37 +72,34 @@ struct ActiveHitVoice {
 };
 
 struct ProAudioEngine {
-    static constexpr size_t kQueueCap = 32; // power of 2
+    static constexpr size_t kQueueCap = 32;
     static constexpr size_t kMaxVoices = 8;
     static constexpr size_t kPcmSlotCount = 4;
 
     AAudioStream* stream = nullptr;
     float sample_rate = 48000.0f;
 
-    // Pre-rendered crisp hitsound PCM buffers
     std::vector<float> hit_outer_pcm;
     std::vector<float> hit_inner_pcm;
     std::vector<float> hit_release_pcm;
 
-    // Lock-free SPSC queue from input/game thread -> AAudio callback thread
     std::array<HitTriggerMsg, kQueueCap> queue{};
     std::atomic<uint32_t> q_write{0};
     std::atomic<uint32_t> q_read{0};
     std::array<ActiveHitVoice, kMaxVoices> voices{};
 
-    // Lock-free rotating slots for imported decoded .osz/.osu audio (real MP3/OGG/WAV)
     std::array<ImportedPcmData, kPcmSlotCount> pcm_slots{};
-    std::atomic<int> active_pcm_slot{-1}; // -1 = use procedural synth BGM
+    std::atomic<int> active_pcm_slot{-1};
     int next_pcm_slot = 0;
 
-    // Song clock & procedural BGM parameters (audio-master clock)
     std::atomic<uint64_t> song_frames{0};
     std::atomic<int64_t> last_cb_mono_ns{0};
     std::atomic<float> bpm{136.0f};
     std::atomic<uint8_t> synth_seed{1};
     std::atomic<bool> playing{false};
+    std::atomic<float> bgm_gain{0.85f};
+    std::atomic<float> sfx_gain{0.90f};
 
-    // Procedural synth state (audio thread only)
     float lead_phase_a = 0.0f;
     float lead_phase_b = 0.0f;
     float bass_phase = 0.0f;
@@ -154,7 +148,6 @@ struct ProAudioEngine {
         auto* self = static_cast<ProAudioEngine*>(user_data);
         auto* out = static_cast<float*>(audio_data);
 
-        // Drain lock-free hitsound trigger queue
         uint32_t r = self->q_read.load(std::memory_order_acquire);
         const uint32_t w = self->q_write.load(std::memory_order_acquire);
         while (r != w) {
@@ -187,6 +180,8 @@ struct ProAudioEngine {
         const float sr = self->sample_rate;
         const float inv_sr = 1.0f / sr;
         const bool is_playing = self->playing.load(std::memory_order_relaxed);
+        const float bgm_g = self->bgm_gain.load(std::memory_order_relaxed);
+        const float sfx_g = self->sfx_gain.load(std::memory_order_relaxed);
         const int pcm_slot = self->active_pcm_slot.load(std::memory_order_acquire);
         const float cur_bpm = self->bpm.load(std::memory_order_relaxed);
         const uint8_t seed = self->synth_seed.load(std::memory_order_relaxed);
@@ -317,11 +312,13 @@ struct ProAudioEngine {
                 ++f_cur;
             }
 
-            // 8-Voice Polyphonic Crisp Hitsounds
+            mix_l *= bgm_g;
+            mix_r *= bgm_g;
+
             for (auto& v : self->voices) {
                 if (!v.active || !v.pcm) continue;
                 if (v.pos < v.pcm->size()) {
-                    const float s = (*v.pcm)[v.pos++];
+                    const float s = (*v.pcm)[v.pos++] * sfx_g;
                     mix_l += s * v.pan_l;
                     mix_r += s * v.pan_r;
                 } else {
@@ -368,13 +365,11 @@ struct ProAudioEngine {
             stream = nullptr;
             return false;
         }
-        LOGI("AAudio started @ %.0f Hz (perf=%d share=%d burst=%d)", sample_rate, perf, share, burst);
         return true;
     }
 
     void start() {
         if (stream) return;
-        // Graceful fallback chain: Exclusive Low-Latency -> Shared Low-Latency -> Shared Default
         if (try_open_stream(AAUDIO_PERFORMANCE_MODE_LOW_LATENCY, AAUDIO_SHARING_MODE_EXCLUSIVE)) return;
         if (try_open_stream(AAUDIO_PERFORMANCE_MODE_LOW_LATENCY, AAUDIO_SHARING_MODE_SHARED)) return;
         try_open_stream(AAUDIO_PERFORMANCE_MODE_NONE, AAUDIO_SHARING_MODE_SHARED);
@@ -387,13 +382,13 @@ struct ProAudioEngine {
         return slot;
     }
 
-    void reset_track(float track_bpm, uint8_t seed, int pcm_slot) noexcept {
+    void reset_track(float track_bpm, uint8_t seed, int pcm_slot, bool start_playing) noexcept {
         active_pcm_slot.store(pcm_slot, std::memory_order_release);
         bpm.store(track_bpm, std::memory_order_relaxed);
         synth_seed.store(seed, std::memory_order_relaxed);
         song_frames.store(0, std::memory_order_release);
         last_cb_mono_ns.store(monotonic_now_ns(), std::memory_order_release);
-        playing.store(true, std::memory_order_release);
+        playing.store(start_playing, std::memory_order_release);
     }
 
     void trigger_hitsound(uint8_t lane, bool release) noexcept {
@@ -408,7 +403,10 @@ struct ProAudioEngine {
         const uint64_t frames = song_frames.load(std::memory_order_acquire);
         const int64_t cb_ns = last_cb_mono_ns.load(std::memory_order_acquire);
         const float base_ms = (static_cast<float>(frames) / std::max(8000.0f, sample_rate)) * 1000.0f;
-        const float interp_ms = std::clamp(static_cast<float>(now_ns - cb_ns) * 1e-6f, 0.0f, 35.0f);
+        const bool is_playing = playing.load(std::memory_order_relaxed);
+        const float interp_ms = is_playing
+            ? std::clamp(static_cast<float>(now_ns - cb_ns) * 1e-6f, 0.0f, 35.0f)
+            : 0.0f;
         return base_ms + interp_ms;
     }
 
@@ -424,7 +422,6 @@ struct ProAudioEngine {
     }
 };
 
-// --- Universal OpenGL ES 2.0 / 3.0 Dual-Pass Batched Renderer ---
 struct Vertex2D {
     float x, y;
     float r, g, b, a;
@@ -452,7 +449,6 @@ struct PlaylistEntry {
     int pcm_slot = -1;
 };
 
-// Universal GLSL ES 1.00 — compiles and runs natively on OpenGL ES 2.0, 3.0, 3.1, 3.2!
 constexpr const char* kVertShader = R"(
 attribute vec2 aPos;
 attribute vec4 aCol;
@@ -554,6 +550,22 @@ const char* judgment_label(maniav4::Judgment j) noexcept {
     return "";
 }
 
+struct ThemeColors {
+    ColorRGBA outer;
+    ColorRGBA inner;
+};
+
+ThemeColors theme_colors(int theme_id) noexcept {
+    switch (theme_id) {
+        case 1: // Classic White / Blue
+            return {{0.945f, 0.961f, 0.980f, 1.0f}, {0.376f, 0.647f, 0.980f, 1.0f}};
+        case 2: // Arcade Cyan / Gold
+            return {{0.133f, 0.827f, 0.933f, 1.0f}, {0.984f, 0.749f, 0.141f, 1.0f}};
+        default: // 0: Subculture Sky / Rose
+            return {{0.220f, 0.741f, 0.973f, 1.0f}, {0.984f, 0.443f, 0.522f, 1.0f}};
+    }
+}
+
 struct NativeAppState {
     static constexpr size_t kMaxParticles = 160;
 
@@ -580,9 +592,18 @@ struct NativeAppState {
 
     int64_t fallback_start_ns = 0;
     int64_t last_frame_ns = 0;
+
+    // User-configurable play settings
     int scroll_speed = 23;
+    int audio_offset_ms = 0;
+    int hit_position_pct = 82;
     bool circle_notes = true;
+    bool upscroll = false;
+    int lane_theme = 0;
     bool auto_play = false;
+
+    bool user_paused = false;
+    float paused_song_ms = 0.0f;
 
     void init_builtin_playlist_locked() {
         if (!playlist.empty()) return;
@@ -615,7 +636,6 @@ struct NativeAppState {
     }
 
     bool init_gl() {
-        // Fresh GL context from GLSurfaceView; never delete stale IDs from a previous lost context
         vbo = 0;
         program = 0;
 
@@ -657,10 +677,9 @@ struct NativeAppState {
             if (!engine) {
                 load_track_locked(current_track);
             } else {
-                audio.playing.store(true, std::memory_order_release);
+                audio.playing.store(!user_paused, std::memory_order_release);
             }
         }
-        LOGI("OpenGL initialized cleanly (program=%u, vbo=%u, pos=%d, col=%d)", program, vbo, pos_loc, col_loc);
         return true;
     }
 
@@ -672,8 +691,44 @@ struct NativeAppState {
         }
     }
 
+    void set_user_paused(bool paused) {
+        std::lock_guard<std::mutex> lock(state_mutex);
+        if (user_paused == paused) return;
+        if (paused) {
+            paused_song_ms = raw_song_time_ms();
+            user_paused = true;
+            pointer_lanes.clear();
+            audio.playing.store(false, std::memory_order_release);
+        } else {
+            user_paused = false;
+            const int64_t now_ns = monotonic_now_ns();
+            fallback_start_ns = now_ns - static_cast<int64_t>(paused_song_ms * 1e6f);
+            last_frame_ns = now_ns;
+            audio.last_cb_mono_ns.store(now_ns, std::memory_order_release);
+            audio.playing.store(true, std::memory_order_release);
+        }
+    }
+
+    void apply_settings(int speed, int offset_ms, int hit_pct, bool circle, bool up, int theme_id, bool auto_on,
+                        float bgm_vol, float sfx_vol) {
+        std::lock_guard<std::mutex> lock(state_mutex);
+        scroll_speed = std::clamp(speed, 12, 36);
+        audio_offset_ms = std::clamp(offset_ms, -150, 150);
+        hit_position_pct = std::clamp(hit_pct, 70, 88);
+        circle_notes = circle;
+        upscroll = up;
+        lane_theme = std::clamp(theme_id, 0, 2);
+        auto_play = auto_on;
+        audio.bgm_gain.store(std::clamp(bgm_vol, 0.0f, 1.0f), std::memory_order_relaxed);
+        audio.sfx_gain.store(std::clamp(sfx_vol, 0.0f, 1.0f), std::memory_order_relaxed);
+        if (engine) {
+            engine->set_auto_play(auto_play);
+        }
+    }
+
     void on_pause() {
         std::lock_guard<std::mutex> lock(state_mutex);
+        paused_song_ms = raw_song_time_ms();
         pointer_lanes.clear();
         audio.stop();
     }
@@ -681,10 +736,12 @@ struct NativeAppState {
     void on_resume() {
         std::lock_guard<std::mutex> lock(state_mutex);
         audio.start();
-        if (engine) {
+        const int64_t now_ns = monotonic_now_ns();
+        fallback_start_ns = now_ns - static_cast<int64_t>(paused_song_ms * 1e6f);
+        last_frame_ns = now_ns;
+        if (engine && !user_paused) {
             audio.playing.store(true, std::memory_order_release);
         }
-        last_frame_ns = monotonic_now_ns();
     }
 
     void check_pending_import_locked() {
@@ -717,7 +774,6 @@ struct NativeAppState {
         }
         playlist = std::move(new_list);
         load_track_locked(0);
-        LOGI("Loaded %zu imported charts (pcm_slot=%d)", incoming.charts.size(), slot);
     }
 
     void load_track_locked(size_t track_idx) {
@@ -738,17 +794,23 @@ struct NativeAppState {
             }
         });
 
+        paused_song_ms = 0.0f;
         fallback_start_ns = monotonic_now_ns();
         last_frame_ns = fallback_start_ns;
-        audio.reset_track(track_bpm, seed, entry.pcm_slot);
+        audio.reset_track(track_bpm, seed, entry.pcm_slot, !user_paused);
     }
 
-    float song_time_ms() const noexcept {
+    float raw_song_time_ms() const noexcept {
+        if (user_paused) return paused_song_ms;
         const int64_t now_ns = monotonic_now_ns();
         if (audio.has_active_stream()) {
             return audio.audio_song_ms(now_ns);
         }
         return static_cast<float>(now_ns - fallback_start_ns) * 1e-6f;
+    }
+
+    float song_time_ms() const noexcept {
+        return raw_song_time_ms() + static_cast<float>(audio_offset_ms);
     }
 
     float song_time_with_age_ms(float age_ms) const noexcept {
@@ -757,19 +819,28 @@ struct NativeAppState {
         return now_song - clamped_age;
     }
 
+    float calc_hit_y(float fh, float hud_bottom) const noexcept {
+        const float ratio = static_cast<float>(hit_position_pct) / 100.0f;
+        if (upscroll) {
+            return std::max(hud_bottom + fh * 0.11f, fh * (1.0f - ratio) + hud_bottom * 0.55f);
+        }
+        return fh * ratio;
+    }
+
     void spawn_burst_locked(uint8_t lane, maniav4::Judgment j, bool is_release) noexcept {
         const float fw = static_cast<float>(std::max(1, width));
         const float fh = static_cast<float>(std::max(1, height));
+        const float hud_bottom = std::min(top_inset, fh * 0.12f) + fh * 0.105f;
         const float lane_w = fw * 0.25f;
         const float cx = (static_cast<float>(lane) + 0.5f) * lane_w;
-        const float cy = fh * 0.82f;
+        const float cy = calc_hit_y(fh, hud_bottom);
         const bool inner = (lane == 1 || lane == 2);
+        const ThemeColors tc = theme_colors(lane_theme);
         const ColorRGBA lane_col = is_release
             ? ColorRGBA{0.992f, 0.878f, 0.278f, 1.0f}
             : (j == maniav4::Judgment::MAX
                 ? ColorRGBA{0.992f, 0.878f, 0.278f, 1.0f}
-                : (inner ? ColorRGBA{0.984f, 0.443f, 0.522f, 1.0f}
-                         : ColorRGBA{0.220f, 0.741f, 0.973f, 1.0f}));
+                : (inner ? tc.inner : tc.outer));
 
         for (int i = 0; i < 12; ++i) {
             auto& p = particles[particle_cursor];
@@ -780,7 +851,7 @@ struct NativeAppState {
             p.x = cx + (prand01() - 0.5f) * lane_w * 0.45f;
             p.y = cy;
             p.vx = std::cos(angle) * speed * 0.85f;
-            p.vy = std::sin(angle) * speed - fh * 0.12f;
+            p.vy = std::sin(angle) * speed + (upscroll ? fh * 0.12f : -fh * 0.12f);
             p.max_life = 0.24f + prand01() * 0.18f;
             p.life = p.max_life;
             p.size = fw * (0.011f + prand01() * 0.012f);
@@ -922,50 +993,20 @@ struct NativeAppState {
 
     int handle_touch(int action, int pointer_id, float x, float y, float age_ms) {
         std::lock_guard<std::mutex> lock(state_mutex);
-        if (!engine || width <= 0 || height <= 0) return 0;
+        if (!engine || width <= 0 || height <= 0 || user_paused) return 0;
 
         const float song_ms = song_time_with_age_ms(age_ms);
         const float fw = static_cast<float>(width);
         const float fh = static_cast<float>(height);
-        const float hud_top = std::min(top_inset, fh * 0.08f);
-        const float hud_h = fh * 0.098f;
+        const float hud_top = std::min(top_inset, fh * 0.12f);
+        const float hud_h = fh * 0.105f;
         const float hud_bottom = hud_top + hud_h;
 
         if (action == kActionDown || action == kActionPointerDown) {
             if (y <= hud_bottom) {
-                const float bx0 = fw * 0.020f;
-                const float btn_w = fw * 0.112f;
-                const float gap = fw * 0.011f;
-
-                const float x0 = bx0;
-                const float x1 = bx0 + (btn_w + gap) * 1.0f;
-                const float x2 = bx0 + (btn_w + gap) * 2.15f;
-                const float x3 = bx0 + (btn_w + gap) * 3.15f;
-                const float x4 = bx0 + (btn_w + gap) * 4.15f;
-
-                if (x >= x0 && x <= x0 + btn_w) {
-                    load_track_locked(current_track + 1);
-                    return 0;
-                }
-                if (x >= x1 && x <= x1 + btn_w * 1.15f) {
-                    return 1; // Signal Java UI thread to open .osu/.osz file picker
-                }
-                if (x >= x2 && x <= x2 + btn_w) {
-                    circle_notes = !circle_notes;
-                    return 0;
-                }
-                if (x >= x3 && x <= x3 + btn_w) {
-                    scroll_speed = (scroll_speed >= 33) ? 18 : (scroll_speed + 3);
-                    return 0;
-                }
-                if (x >= x4 && x <= x4 + btn_w * 1.08f) {
-                    auto_play = !auto_play;
-                    engine->set_auto_play(auto_play);
-                    return 0;
-                }
+                // Top-right score tap restarts current track
                 if (x > fw * 0.68f) {
                     load_track_locked(current_track);
-                    return 0;
                 }
                 return 0;
             }
@@ -1010,44 +1051,52 @@ struct NativeAppState {
             cur_h = height;
 
             const int64_t now_ns = monotonic_now_ns();
-            const float dt = std::clamp(static_cast<float>(now_ns - last_frame_ns) * 1e-9f, 0.001f, 0.05f);
+            const float dt = user_paused
+                ? 0.0f
+                : std::clamp(static_cast<float>(now_ns - last_frame_ns) * 1e-9f, 0.001f, 0.05f);
             last_frame_ns = now_ns;
 
             const float song_ms = song_time_ms();
-            engine->update(song_ms, dt);
+            if (!user_paused) {
+                engine->update(song_ms, dt);
 
-            const float fw = static_cast<float>(cur_w);
-            const float fh = static_cast<float>(cur_h);
-            const float gravity = fh * 0.65f;
-            for (auto& p : particles) {
-                if (!p.active) continue;
-                p.life -= dt;
-                if (p.life <= 0.0f) {
-                    p.active = false;
-                    continue;
+                const float fh = static_cast<float>(cur_h);
+                const float gravity = fh * 0.65f;
+                for (auto& p : particles) {
+                    if (!p.active) continue;
+                    p.life -= dt;
+                    if (p.life <= 0.0f) {
+                        p.active = false;
+                        continue;
+                    }
+                    p.x += p.vx * dt;
+                    p.y += p.vy * dt;
+                    p.vy += (upscroll ? -gravity : gravity) * dt;
                 }
-                p.x += p.vx * dt;
-                p.y += p.vy * dt;
-                p.vy += gravity * dt;
-            }
 
-            if (engine->stats().finished) {
-                load_track_locked(current_track);
+                if (engine->stats().finished) {
+                    load_track_locked(current_track);
+                }
             }
 
             batch_alpha.clear();
             batch_add.clear();
 
+            const float fw = static_cast<float>(cur_w);
+            const float fh = static_cast<float>(cur_h);
+            const float hud_top = std::min(top_inset, fh * 0.12f);
+            const float hud_h = fh * 0.105f;
+            const float hud_bottom = hud_top + hud_h;
+
             const float lane_w = fw * 0.25f;
-            const float hit_y = fh * 0.82f;
+            const float hit_y = calc_hit_y(fh, hud_bottom);
+            const float dir = upscroll ? -1.0f : 1.0f;
             const float px_per_ms = std::max(0.15f, (static_cast<float>(scroll_speed) / 22.0f) * (fh / 580.0f));
             const float note_h = std::clamp(fh * 0.029f, 26.0f, 52.0f);
             const float pad_x = lane_w * 0.075f;
             const float note_w = lane_w - pad_x * 2.0f;
             const float circle_r = std::min(note_w * 0.44f, fh * 0.033f);
-            const float hud_top = std::min(top_inset, fh * 0.08f);
-            const float hud_h = fh * 0.098f;
-            const float hud_bottom = hud_top + hud_h;
+            const ThemeColors tc = theme_colors(lane_theme);
 
             const float beat_ms = 60000.0f / std::max(40.0f, engine->chart().bpm);
             const float beat_phase = (song_ms > 0.0f) ? std::fmod(song_ms, beat_ms) / beat_ms : 0.0f;
@@ -1059,19 +1108,29 @@ struct NativeAppState {
                       {0.067f, 0.102f, 0.220f, 1.0f});
 
             if (beat_pulse > 0.02f) {
-                push_quad(batch_add, fw, fh, 0.0f, hit_y - fh * 0.22f, fw, fh * 0.22f,
-                          {0.220f, 0.741f, 0.973f, 0.0f},
-                          {0.220f, 0.741f, 0.973f, 0.14f * beat_pulse});
+                const float aura_h = fh * 0.22f;
+                if (upscroll) {
+                    push_quad(batch_add, fw, fh, 0.0f, hit_y, fw, aura_h,
+                              {tc.outer.r, tc.outer.g, tc.outer.b, 0.14f * beat_pulse},
+                              {tc.outer.r, tc.outer.g, tc.outer.b, 0.0f});
+                } else {
+                    push_quad(batch_add, fw, fh, 0.0f, hit_y - aura_h, fw, aura_h,
+                              {tc.outer.r, tc.outer.g, tc.outer.b, 0.0f},
+                              {tc.outer.r, tc.outer.g, tc.outer.b, 0.14f * beat_pulse});
+                }
             }
 
             // 2. Lane Columns, Gradient Key Beams, Dividers & Receptors
+            const float pad_top = upscroll ? hud_bottom : (hit_y + 8.0f);
+            const float pad_h = upscroll
+                ? std::max(40.0f, hit_y - hud_bottom - 8.0f)
+                : std::max(48.0f, fh - hit_y - 12.0f);
+
             for (int lane = 0; lane < 4; ++lane) {
                 const float lx = static_cast<float>(lane) * lane_w;
                 const float cx = lx + lane_w * 0.5f;
                 const bool inner = (lane == 1 || lane == 2);
-                const ColorRGBA accent = inner
-                    ? ColorRGBA{0.984f, 0.443f, 0.522f, 1.0f}
-                    : ColorRGBA{0.220f, 0.741f, 0.973f, 1.0f};
+                const ColorRGBA accent = inner ? tc.inner : tc.outer;
 
                 push_rect(batch_alpha, fw, fh, lx, 0.0f, lane_w, fh,
                           {1.0f, 1.0f, 1.0f, inner ? 0.024f : 0.008f});
@@ -1087,16 +1146,23 @@ struct NativeAppState {
                         ? std::max(0.40f, st.flash_alpha * 0.58f)
                         : st.flash_alpha * 0.45f;
                     const float beam_h = fh * 0.46f;
-                    push_quad(batch_add, fw, fh, lx + 2.0f, hit_y - beam_h, lane_w - 4.0f, beam_h,
-                              {accent.r, accent.g, accent.b, 0.0f},
-                              {accent.r, accent.g, accent.b, inten});
+                    if (upscroll) {
+                        push_quad(batch_add, fw, fh, lx + 2.0f, hit_y, lane_w - 4.0f, beam_h,
+                                  {accent.r, accent.g, accent.b, inten},
+                                  {accent.r, accent.g, accent.b, 0.0f});
+                    } else {
+                        push_quad(batch_add, fw, fh, lx + 2.0f, hit_y - beam_h, lane_w - 4.0f, beam_h,
+                                  {accent.r, accent.g, accent.b, 0.0f},
+                                  {accent.r, accent.g, accent.b, inten});
+                    }
                 }
 
-                // Bottom touch pad
-                push_rect(batch_alpha, fw, fh, lx + 3.0f, hit_y + 8.0f, lane_w - 6.0f, fh - hit_y - 12.0f,
+                // Touch pad
+                push_rect(batch_alpha, fw, fh, lx + 3.0f, pad_top, lane_w - 6.0f, pad_h,
                           st.pressed ? ColorRGBA{accent.r, accent.g, accent.b, 0.36f}
                                      : ColorRGBA{0.051f, 0.071f, 0.141f, 0.92f});
-                push_rect(batch_alpha, fw, fh, lx + 6.0f, hit_y + 10.0f, lane_w - 12.0f, 6.0f,
+                const float bar_accent_y = upscroll ? (pad_top + pad_h - 8.0f) : (pad_top + 2.0f);
+                push_rect(batch_alpha, fw, fh, lx + 6.0f, bar_accent_y, lane_w - 12.0f, 6.0f,
                           st.pressed ? ColorRGBA{1.0f, 1.0f, 1.0f, 0.96f}
                                      : ColorRGBA{accent.r, accent.g, accent.b, 0.62f});
 
@@ -1126,7 +1192,7 @@ struct NativeAppState {
                 }
 
                 char key_lbl[2] = {static_cast<char>('1' + lane), '\0'};
-                push_text(batch_alpha, fw, fh, key_lbl, cx, hit_y + (fh - hit_y) * 0.56f,
+                push_text(batch_alpha, fw, fh, key_lbl, cx, pad_top + pad_h * 0.52f,
                           fw * 0.0085f,
                           st.pressed ? ColorRGBA{1.0f, 1.0f, 1.0f, 1.0f}
                                      : ColorRGBA{0.58f, 0.64f, 0.72f, 0.72f},
@@ -1138,8 +1204,8 @@ struct NativeAppState {
             const float visible_ms = std::min(8000.0f, fh / px_per_ms + 300.0f);
             const float first_m = std::max(0.0f, std::floor((song_ms - 300.0f) / measure_ms)) * measure_ms;
             for (float t = first_m; t < song_ms + visible_ms; t += measure_ms) {
-                const float y = hit_y - (t - song_ms) * px_per_ms;
-                if (y >= hud_bottom && y <= hit_y) {
+                const float y = hit_y - dir * (t - song_ms) * px_per_ms;
+                if (y >= hud_bottom && y <= fh) {
                     push_rect(batch_alpha, fw, fh, 0.0f, y - 1.0f, fw, 2.0f, {0.58f, 0.64f, 0.72f, 0.16f});
                 }
             }
@@ -1164,14 +1230,12 @@ struct NativeAppState {
                 const float head_t = (n.state == maniav4::NoteState::Holding)
                     ? std::max(song_ms, static_cast<float>(n.time_ms))
                     : static_cast<float>(n.time_ms);
-                const float head_y = hit_y - (head_t - song_ms) * px_per_ms;
-                const float tail_y = hit_y - (static_cast<float>(n.end_ms) - song_ms) * px_per_ms;
+                const float head_y = hit_y - dir * (head_t - song_ms) * px_per_ms;
+                const float tail_y = hit_y - dir * (static_cast<float>(n.end_ms) - song_ms) * px_per_ms;
                 if (std::max(head_y, tail_y) < -70.0f || std::min(head_y, tail_y) > fh + 70.0f) continue;
 
                 const bool inner = (n.lane == 1 || n.lane == 2);
-                const ColorRGBA col = inner
-                    ? ColorRGBA{0.984f, 0.443f, 0.522f, 1.0f}
-                    : ColorRGBA{0.220f, 0.741f, 0.973f, 1.0f};
+                const ColorRGBA col = inner ? tc.inner : tc.outer;
                 const float alpha = (n.state == maniav4::NoteState::Missed) ? 0.28f : 1.0f;
                 const float x = static_cast<float>(n.lane) * lane_w + pad_x;
                 const float cx = static_cast<float>(n.lane) * lane_w + lane_w * 0.5f;
@@ -1225,7 +1289,7 @@ struct NativeAppState {
                 }
             }
 
-            // 6. Diamond Hit-Burst Particles (Additive)
+            // 6. Diamond Hit-Burst Particles
             for (const auto& p : particles) {
                 if (!p.active) continue;
                 const float ratio = p.life / p.max_life;
@@ -1237,7 +1301,8 @@ struct NativeAppState {
             const auto& st = engine->stats();
             const float bar_w = fw * 0.58f;
             const float bar_x = (fw - bar_w) * 0.5f;
-            const float bar_y = hit_y - (circle_notes ? (circle_r + fh * 0.022f) : (fh * 0.032f));
+            const float bar_off = circle_notes ? (circle_r + fh * 0.022f) : (fh * 0.032f);
+            const float bar_y = upscroll ? (hit_y + bar_off) : (hit_y - bar_off);
             const float max_span_ms = 150.0f;
 
             push_rect(batch_alpha, fw, fh, bar_x, bar_y - 4.0f, bar_w, 8.0f, {0.06f, 0.09f, 0.16f, 0.78f});
@@ -1258,7 +1323,7 @@ struct NativeAppState {
 
             // 8. Center Combo & Judgment Display
             const float judge_age = song_ms - static_cast<float>(st.last_judgment_ms);
-            const float center_y = fh * 0.42f;
+            const float center_y = upscroll ? (fh * 0.58f) : (fh * 0.42f);
 
             if (st.combo > 0) {
                 const float pop = (judge_age >= 0.0f && judge_age < 110.0f)
@@ -1268,7 +1333,7 @@ struct NativeAppState {
                 std::snprintf(combo_buf, sizeof(combo_buf), "%u", st.combo);
                 const float c_px = fw * 0.017f * pop;
                 push_text(batch_add, fw, fh, combo_buf, fw * 0.5f, center_y - fh * 0.045f, c_px * 1.04f,
-                          {0.220f, 0.741f, 0.973f, 0.40f}, true);
+                          {tc.outer.r, tc.outer.g, tc.outer.b, 0.40f}, true);
                 push_text(batch_alpha, fw, fh, combo_buf, fw * 0.5f, center_y - fh * 0.045f, c_px,
                           {1.0f, 1.0f, 1.0f, 0.96f}, true);
             }
@@ -1301,43 +1366,11 @@ struct NativeAppState {
                 }
             }
 
-            // 9. Top Interactive Arcade HUD Strip (respecting notch/cutout inset)
+            // 9. Top Arcade HUD Strip (left space reserved for crisp native Korean Settings + Load buttons)
             push_quad(batch_alpha, fw, fh, 0.0f, 0.0f, fw, hud_bottom,
                       {0.027f, 0.039f, 0.086f, 0.96f},
-                      {0.027f, 0.039f, 0.086f, 0.78f});
+                      {0.027f, 0.039f, 0.086f, 0.80f});
             push_rect(batch_alpha, fw, fh, 0.0f, hud_top, fw, 4.0f, {0.220f, 0.741f, 0.973f, 0.95f});
-
-            const float btn_y = hud_top + hud_h * 0.14f;
-            const float btn_h = hud_h * 0.42f;
-            const float btn_w = fw * 0.112f;
-            const float gap = fw * 0.011f;
-            const float bx0 = fw * 0.020f;
-
-            const bool cur_imported = (!playlist.empty() && playlist[current_track].is_imported);
-            char trk_lbl[8];
-            std::snprintf(trk_lbl, sizeof(trk_lbl), "%c%u",
-                          cur_imported ? 'I' : 'T',
-                          static_cast<unsigned>(current_track + 1));
-            char spd_lbl[8];
-            std::snprintf(spd_lbl, sizeof(spd_lbl), "S%d", scroll_speed);
-
-            auto draw_pill = [&](float x, float w, const char* txt, ColorRGBA bg, ColorRGBA fg) {
-                push_rect(batch_alpha, fw, fh, x, btn_y, w, btn_h, bg);
-                push_text(batch_alpha, fw, fh, txt, x + w * 0.5f, btn_y + btn_h * 0.5f, fw * 0.0044f, fg, true);
-            };
-
-            draw_pill(bx0 + (btn_w + gap) * 0.0f, btn_w, trk_lbl,
-                      {0.10f, 0.15f, 0.28f, 0.92f}, {0.992f, 0.878f, 0.278f, 1.0f});
-            draw_pill(bx0 + (btn_w + gap) * 1.0f, btn_w * 1.15f, "LOAD",
-                      {0.12f, 0.28f, 0.22f, 0.94f}, {0.30f, 0.95f, 0.68f, 1.0f});
-            draw_pill(bx0 + (btn_w + gap) * 2.15f, btn_w, circle_notes ? "CIR" : "BAR",
-                      circle_notes ? ColorRGBA{0.22f, 0.14f, 0.32f, 0.94f} : ColorRGBA{0.10f, 0.15f, 0.28f, 0.92f},
-                      circle_notes ? ColorRGBA{0.984f, 0.443f, 0.522f, 1.0f} : ColorRGBA{0.220f, 0.741f, 0.973f, 1.0f});
-            draw_pill(bx0 + (btn_w + gap) * 3.15f, btn_w, spd_lbl,
-                      {0.10f, 0.15f, 0.28f, 0.92f}, {0.220f, 0.741f, 0.973f, 1.0f});
-            draw_pill(bx0 + (btn_w + gap) * 4.15f, btn_w * 1.08f, "AUTO",
-                      auto_play ? ColorRGBA{0.992f, 0.750f, 0.180f, 0.92f} : ColorRGBA{0.10f, 0.15f, 0.28f, 0.92f},
-                      auto_play ? ColorRGBA{0.05f, 0.07f, 0.12f, 1.0f} : ColorRGBA{0.75f, 0.80f, 0.88f, 1.0f});
 
             // Score & Accuracy (top-right)
             char score_buf[16];
@@ -1348,14 +1381,14 @@ struct NativeAppState {
             push_text(batch_alpha, fw, fh, score_buf, fw * 0.835f, hud_top + hud_h * 0.30f, fw * 0.0062f, {1.0f, 1.0f, 1.0f, 1.0f}, true);
             push_text(batch_alpha, fw, fh, acc_buf, fw * 0.855f, hud_top + hud_h * 0.62f, fw * 0.0048f, {0.220f, 0.741f, 0.973f, 1.0f}, true);
 
-            // HP Bar
+            // HP Bar (bottom-left of HUD strip)
             const float hp_pct = std::clamp(st.hp / 100.0f, 0.0f, 1.0f);
             const ColorRGBA hp_col = (st.hp > 50.0f)
                 ? ColorRGBA{0.220f, 0.741f, 0.973f, 0.96f}
                 : (st.hp > 25.0f ? ColorRGBA{0.984f, 0.749f, 0.141f, 0.96f}
                                  : ColorRGBA{0.957f, 0.247f, 0.369f, 0.96f});
-            push_rect(batch_alpha, fw, fh, bx0, hud_top + hud_h * 0.70f, fw * 0.62f, 10.0f, {0.12f, 0.16f, 0.26f, 0.90f});
-            push_rect(batch_alpha, fw, fh, bx0, hud_top + hud_h * 0.70f, fw * 0.62f * hp_pct, 10.0f, hp_col);
+            push_rect(batch_alpha, fw, fh, fw * 0.024f, hud_top + hud_h * 0.76f, fw * 0.62f, 9.0f, {0.12f, 0.16f, 0.26f, 0.90f});
+            push_rect(batch_alpha, fw, fh, fw * 0.024f, hud_top + hud_h * 0.76f, fw * 0.62f * hp_pct, 9.0f, hp_col);
 
             // Song Progress Hairline
             const float prog = std::clamp(song_ms / static_cast<float>(std::max(1, engine->chart().duration_ms)), 0.0f, 1.0f);
@@ -1363,7 +1396,6 @@ struct NativeAppState {
             push_rect(batch_alpha, fw, fh, 0.0f, hud_bottom - 4.0f, fw * prog, 4.0f, {0.984f, 0.443f, 0.522f, 0.95f});
         }
 
-        // Submit GL commands without holding state_mutex so touch input is never stalled by GPU
         glViewport(0, 0, cur_w, cur_h);
         glClearColor(0.024f, 0.035f, 0.075f, 1.0f);
         glClear(GL_COLOR_BUFFER_BIT);
@@ -1420,6 +1452,102 @@ Java_com_maniav4_emulator_ManiaActivity_nativeOnPause(JNIEnv* /*env*/, jclass /*
 extern "C" JNIEXPORT void JNICALL
 Java_com_maniav4_emulator_ManiaActivity_nativeOnResume(JNIEnv* /*env*/, jclass /*clazz*/) {
     get_app().on_resume();
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_maniav4_emulator_ManiaActivity_nativeSetPaused(JNIEnv* /*env*/, jclass /*clazz*/, jboolean paused) {
+    get_app().set_user_paused(paused == JNI_TRUE);
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_maniav4_emulator_ManiaActivity_nativeApplySettings(
+    JNIEnv* /*env*/,
+    jclass /*clazz*/,
+    jint scrollSpeed,
+    jint audioOffsetMs,
+    jint hitPosPct,
+    jboolean circleNotes,
+    jboolean upscroll,
+    jint laneTheme,
+    jboolean autoPlay,
+    jfloat bgmVol,
+    jfloat sfxVol) {
+    get_app().apply_settings(
+        static_cast<int>(scrollSpeed),
+        static_cast<int>(audioOffsetMs),
+        static_cast<int>(hitPosPct),
+        circleNotes == JNI_TRUE,
+        upscroll == JNI_TRUE,
+        static_cast<int>(laneTheme),
+        autoPlay == JNI_TRUE,
+        static_cast<float>(bgmVol),
+        static_cast<float>(sfxVol));
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_maniav4_emulator_ManiaActivity_nativeRestartTrack(JNIEnv* /*env*/, jclass /*clazz*/) {
+    auto& app = get_app();
+    std::lock_guard<std::mutex> lock(app.state_mutex);
+    app.load_track_locked(app.current_track);
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_maniav4_emulator_ManiaActivity_nativeSelectTrack(JNIEnv* /*env*/, jclass /*clazz*/, jint idx) {
+    auto& app = get_app();
+    std::lock_guard<std::mutex> lock(app.state_mutex);
+    if (idx >= 0) {
+        app.load_track_locked(static_cast<size_t>(idx));
+    }
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_com_maniav4_emulator_ManiaActivity_nativeGetCurrentTrackIndex(JNIEnv* /*env*/, jclass /*clazz*/) {
+    auto& app = get_app();
+    std::lock_guard<std::mutex> lock(app.state_mutex);
+    return static_cast<jint>(app.current_track);
+}
+
+extern "C" JNIEXPORT jobjectArray JNICALL
+Java_com_maniav4_emulator_ManiaActivity_nativeGetTrackTitles(JNIEnv* env, jclass /*clazz*/) {
+    auto& app = get_app();
+    std::lock_guard<std::mutex> lock(app.state_mutex);
+    app.init_builtin_playlist_locked();
+
+    auto safe_mutf8 = [](const std::string& in) -> std::string {
+        std::string out;
+        out.reserve(in.size());
+        for (size_t i = 0; i < in.size();) {
+            const unsigned char c = static_cast<unsigned char>(in[i]);
+            if (c < 0x80) {
+                out.push_back(static_cast<char>(c));
+                ++i;
+            } else if ((c & 0xE0) == 0xC0 && i + 1 < in.size() &&
+                       (static_cast<unsigned char>(in[i + 1]) & 0xC0) == 0x80) {
+                out.append(in, i, 2);
+                i += 2;
+            } else if ((c & 0xF0) == 0xE0 && i + 2 < in.size() &&
+                       (static_cast<unsigned char>(in[i + 1]) & 0xC0) == 0x80 &&
+                       (static_cast<unsigned char>(in[i + 2]) & 0xC0) == 0x80) {
+                out.append(in, i, 3);
+                i += 3;
+            } else {
+                // Skip invalid bytes or 4-byte supplementary UTF-8 so NewStringUTF never faults
+                ++i;
+            }
+        }
+        return out;
+    };
+
+    jclass strCls = env->FindClass("java/lang/String");
+    jobjectArray arr = env->NewObjectArray(static_cast<jsize>(app.playlist.size()), strCls, nullptr);
+    for (size_t i = 0; i < app.playlist.size(); ++i) {
+        const auto& e = app.playlist[i];
+        std::string label = (e.is_imported ? "[불러옴] " : "[내장] ") + safe_mutf8(e.chart.title) + " (" + safe_mutf8(e.chart.version) + ")";
+        jstring jstr = env->NewStringUTF(label.c_str());
+        env->SetObjectArrayElement(arr, static_cast<jsize>(i), jstr);
+        env->DeleteLocalRef(jstr);
+    }
+    return arr;
 }
 
 extern "C" JNIEXPORT jint JNICALL
