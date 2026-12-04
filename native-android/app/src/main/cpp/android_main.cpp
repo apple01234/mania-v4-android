@@ -52,6 +52,8 @@ struct ImportedPcmData {
 struct PendingBeatmapImport {
     bool ready = false;
     std::vector<maniav4::Chart> charts;
+    std::vector<std::string> audio_keys;
+    std::string initial_audio_key;
     std::shared_ptr<ImportedPcmData> audio;
 };
 
@@ -74,7 +76,7 @@ struct ActiveHitVoice {
 struct ProAudioEngine {
     static constexpr size_t kQueueCap = 32;
     static constexpr size_t kMaxVoices = 8;
-    static constexpr size_t kPcmSlotCount = 4;
+    static constexpr size_t kPcmSlotCount = 8;
 
     AAudioStream* stream = nullptr;
     float sample_rate = 48000.0f;
@@ -90,6 +92,7 @@ struct ProAudioEngine {
 
     std::array<ImportedPcmData, kPcmSlotCount> pcm_slots{};
     std::atomic<int> active_pcm_slot{-1};
+    std::atomic<int> last_cb_pcm_slot{-1};
     int next_pcm_slot = 0;
 
     std::atomic<uint64_t> song_frames{0};
@@ -183,6 +186,7 @@ struct ProAudioEngine {
         const float bgm_g = self->bgm_gain.load(std::memory_order_relaxed);
         const float sfx_g = self->sfx_gain.load(std::memory_order_relaxed);
         const int pcm_slot = self->active_pcm_slot.load(std::memory_order_acquire);
+        self->last_cb_pcm_slot.store(pcm_slot, std::memory_order_release);
         const float cur_bpm = self->bpm.load(std::memory_order_relaxed);
         const uint8_t seed = self->synth_seed.load(std::memory_order_relaxed);
 
@@ -376,8 +380,14 @@ struct ProAudioEngine {
     }
 
     int load_imported_pcm(const ImportedPcmData& data) {
-        const int slot = next_pcm_slot;
-        next_pcm_slot = (next_pcm_slot + 1) % static_cast<int>(kPcmSlotCount);
+        const int cur_active = active_pcm_slot.load(std::memory_order_acquire);
+        const int cb_slot = last_cb_pcm_slot.load(std::memory_order_acquire);
+        int slot = next_pcm_slot;
+        for (size_t tries = 0; tries < kPcmSlotCount; ++tries) {
+            if (slot != cur_active && slot != cb_slot) break;
+            slot = (slot + 1) % static_cast<int>(kPcmSlotCount);
+        }
+        next_pcm_slot = (slot + 1) % static_cast<int>(kPcmSlotCount);
         pcm_slots[static_cast<size_t>(slot)] = data;
         return slot;
     }
@@ -446,6 +456,7 @@ struct HitParticle {
 struct PlaylistEntry {
     maniav4::Chart chart;
     bool is_imported = false;
+    std::string audio_key;
     int pcm_slot = -1;
 };
 
@@ -611,6 +622,7 @@ struct NativeAppState {
             playlist.push_back(PlaylistEntry{
                 maniav4::ManiaEngine::create_builtin_chart(i),
                 false,
+                {},
                 -1
             });
         }
@@ -750,6 +762,8 @@ struct NativeAppState {
             std::lock_guard<std::mutex> lock(g_import_mutex);
             if (!g_pending_import.ready) return;
             incoming.charts = std::move(g_pending_import.charts);
+            incoming.audio_keys = std::move(g_pending_import.audio_keys);
+            incoming.initial_audio_key = std::move(g_pending_import.initial_audio_key);
             incoming.audio = std::move(g_pending_import.audio);
             incoming.ready = true;
             g_pending_import.ready = false;
@@ -757,18 +771,24 @@ struct NativeAppState {
 
         if (incoming.charts.empty()) return;
 
-        int slot = -1;
-        if (incoming.audio && !incoming.audio->stereo_samples.empty()) {
-            slot = audio.load_imported_pcm(*incoming.audio);
+        int initial_slot = -1;
+        if (incoming.audio && !incoming.audio->stereo_samples.empty() && !incoming.initial_audio_key.empty()) {
+            initial_slot = audio.load_imported_pcm(*incoming.audio);
         }
 
         std::vector<PlaylistEntry> new_list;
         new_list.reserve(incoming.charts.size() + playlist.size());
-        for (auto& ch : incoming.charts) {
-            new_list.push_back(PlaylistEntry{std::move(ch), true, slot});
+        for (size_t i = 0; i < incoming.charts.size(); ++i) {
+            std::string key = (i < incoming.audio_keys.size()) ? std::move(incoming.audio_keys[i]) : std::string{};
+            const int assigned_slot =
+                (initial_slot >= 0 && !key.empty() && key == incoming.initial_audio_key)
+                    ? initial_slot
+                    : -1;
+            new_list.push_back(PlaylistEntry{std::move(incoming.charts[i]), true, std::move(key), assigned_slot});
         }
         for (auto& old_e : playlist) {
             if (!old_e.is_imported) {
+                old_e.pcm_slot = -1;
                 new_list.push_back(std::move(old_e));
             }
         }
@@ -1488,6 +1508,7 @@ extern "C" JNIEXPORT void JNICALL
 Java_com_maniav4_emulator_ManiaActivity_nativeRestartTrack(JNIEnv* /*env*/, jclass /*clazz*/) {
     auto& app = get_app();
     std::lock_guard<std::mutex> lock(app.state_mutex);
+    app.check_pending_import_locked();
     app.load_track_locked(app.current_track);
 }
 
@@ -1495,15 +1516,96 @@ extern "C" JNIEXPORT void JNICALL
 Java_com_maniav4_emulator_ManiaActivity_nativeSelectTrack(JNIEnv* /*env*/, jclass /*clazz*/, jint idx) {
     auto& app = get_app();
     std::lock_guard<std::mutex> lock(app.state_mutex);
+    app.check_pending_import_locked();
     if (idx >= 0) {
         app.load_track_locked(static_cast<size_t>(idx));
     }
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_maniav4_emulator_ManiaActivity_nativeIsTrackAudioReady(JNIEnv* /*env*/, jclass /*clazz*/, jint idx) {
+    auto& app = get_app();
+    std::lock_guard<std::mutex> lock(app.state_mutex);
+    app.check_pending_import_locked();
+    app.init_builtin_playlist_locked();
+    if (idx < 0 || static_cast<size_t>(idx) >= app.playlist.size()) return JNI_TRUE;
+    const auto& e = app.playlist[static_cast<size_t>(idx)];
+    if (!e.is_imported || e.audio_key.empty()) return JNI_TRUE;
+    return e.pcm_slot >= 0 ? JNI_TRUE : JNI_FALSE;
+}
+
+static std::shared_ptr<ImportedPcmData> convert_jni_pcm(
+    JNIEnv* env, jshortArray pcmInterleaved, jint sampleRate, jint channels) {
+    if (!pcmInterleaved || sampleRate <= 0 || channels <= 0) return nullptr;
+    const jsize total_shorts = env->GetArrayLength(pcmInterleaved);
+    if (total_shorts <= 0) return nullptr;
+    jshort* raw = env->GetShortArrayElements(pcmInterleaved, nullptr);
+    if (!raw) return nullptr;
+
+    auto pcm_ptr = std::make_shared<ImportedPcmData>();
+    pcm_ptr->sample_rate = static_cast<int>(sampleRate);
+    const size_t frames = static_cast<size_t>(total_shorts) / static_cast<size_t>(channels);
+    pcm_ptr->stereo_samples.resize(frames * 2);
+    constexpr float kInvShort = 1.0f / 32768.0f;
+    if (channels == 1) {
+        for (size_t f = 0; f < frames; ++f) {
+            const float v = static_cast<float>(raw[f]) * kInvShort;
+            pcm_ptr->stereo_samples[f * 2] = v;
+            pcm_ptr->stereo_samples[f * 2 + 1] = v;
+        }
+    } else {
+        for (size_t f = 0; f < frames; ++f) {
+            pcm_ptr->stereo_samples[f * 2] = static_cast<float>(raw[f * channels]) * kInvShort;
+            pcm_ptr->stereo_samples[f * 2 + 1] = static_cast<float>(raw[f * channels + 1]) * kInvShort;
+        }
+    }
+    env->ReleaseShortArrayElements(pcmInterleaved, raw, JNI_ABORT);
+    return pcm_ptr;
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_maniav4_emulator_ManiaActivity_nativeSelectTrackWithAudio(
+    JNIEnv* env,
+    jclass /*clazz*/,
+    jint idx,
+    jshortArray pcmInterleaved,
+    jint sampleRate,
+    jint channels) {
+    auto pcm_ptr = convert_jni_pcm(env, pcmInterleaved, sampleRate, channels);
+    auto& app = get_app();
+    std::lock_guard<std::mutex> lock(app.state_mutex);
+    app.check_pending_import_locked();
+    app.init_builtin_playlist_locked();
+    if (idx < 0 || static_cast<size_t>(idx) >= app.playlist.size()) return;
+
+    const size_t target = static_cast<size_t>(idx);
+    if (pcm_ptr && !pcm_ptr->stereo_samples.empty()) {
+        const int new_slot = app.audio.load_imported_pcm(*pcm_ptr);
+        const std::string target_key = app.playlist[target].audio_key;
+        for (auto& entry : app.playlist) {
+            if (entry.pcm_slot == new_slot) {
+                entry.pcm_slot = -1;
+            }
+        }
+        app.playlist[target].pcm_slot = new_slot;
+        if (!target_key.empty()) {
+            for (auto& entry : app.playlist) {
+                if (entry.is_imported && entry.audio_key == target_key) {
+                    entry.pcm_slot = new_slot;
+                }
+            }
+        }
+    } else {
+        app.playlist[target].pcm_slot = -1;
+    }
+    app.load_track_locked(target);
 }
 
 extern "C" JNIEXPORT jint JNICALL
 Java_com_maniav4_emulator_ManiaActivity_nativeGetCurrentTrackIndex(JNIEnv* /*env*/, jclass /*clazz*/) {
     auto& app = get_app();
     std::lock_guard<std::mutex> lock(app.state_mutex);
+    app.check_pending_import_locked();
     return static_cast<jint>(app.current_track);
 }
 
@@ -1511,6 +1613,7 @@ extern "C" JNIEXPORT jobjectArray JNICALL
 Java_com_maniav4_emulator_ManiaActivity_nativeGetTrackTitles(JNIEnv* env, jclass /*clazz*/) {
     auto& app = get_app();
     std::lock_guard<std::mutex> lock(app.state_mutex);
+    app.check_pending_import_locked();
     app.init_builtin_playlist_locked();
 
     auto safe_mutf8 = [](const std::string& in) -> std::string {
@@ -1550,18 +1653,25 @@ Java_com_maniav4_emulator_ManiaActivity_nativeGetTrackTitles(JNIEnv* env, jclass
     return arr;
 }
 
-extern "C" JNIEXPORT jint JNICALL
+extern "C" JNIEXPORT jintArray JNICALL
 Java_com_maniav4_emulator_ManiaActivity_nativeOnBeatmapImported(
     JNIEnv* env,
     jclass /*clazz*/,
     jobjectArray osuTexts,
+    jobjectArray audioKeys,
+    jstring initialAudioKey,
     jshortArray pcmInterleaved,
     jint sampleRate,
     jint channels) {
-    if (!osuTexts) return 0;
+    if (!osuTexts) return env->NewIntArray(0);
 
     std::vector<maniav4::Chart> parsed_charts;
+    std::vector<std::string> parsed_audio_keys;
+    std::vector<jint> accepted_indices;
+
     const jsize count = env->GetArrayLength(osuTexts);
+    const jsize key_count = audioKeys ? env->GetArrayLength(audioKeys) : 0;
+
     for (jsize i = 0; i < count; ++i) {
         auto jstr = static_cast<jstring>(env->GetObjectArrayElement(osuTexts, i));
         if (!jstr) continue;
@@ -1569,49 +1679,51 @@ Java_com_maniav4_emulator_ManiaActivity_nativeOnBeatmapImported(
         if (chars) {
             auto parsed = maniav4::parse_osu_beatmap(chars);
             if (parsed.has_value()) {
+                std::string key_str;
+                if (audioKeys && i < key_count) {
+                    auto jkey = static_cast<jstring>(env->GetObjectArrayElement(audioKeys, i));
+                    if (jkey) {
+                        const char* kchars = env->GetStringUTFChars(jkey, nullptr);
+                        if (kchars) {
+                            key_str = kchars;
+                            env->ReleaseStringUTFChars(jkey, kchars);
+                        }
+                        env->DeleteLocalRef(jkey);
+                    }
+                }
                 parsed_charts.push_back(std::move(*parsed));
+                parsed_audio_keys.push_back(std::move(key_str));
+                accepted_indices.push_back(i);
             }
             env->ReleaseStringUTFChars(jstr, chars);
         }
         env->DeleteLocalRef(jstr);
     }
 
-    if (parsed_charts.empty()) return 0;
+    if (parsed_charts.empty()) return env->NewIntArray(0);
 
-    std::shared_ptr<ImportedPcmData> pcm_ptr;
-    if (pcmInterleaved && sampleRate > 0 && channels > 0) {
-        const jsize total_shorts = env->GetArrayLength(pcmInterleaved);
-        if (total_shorts > 0) {
-            jshort* raw = env->GetShortArrayElements(pcmInterleaved, nullptr);
-            if (raw) {
-                pcm_ptr = std::make_shared<ImportedPcmData>();
-                pcm_ptr->sample_rate = static_cast<int>(sampleRate);
-                const size_t frames = static_cast<size_t>(total_shorts) / static_cast<size_t>(channels);
-                pcm_ptr->stereo_samples.resize(frames * 2);
-                constexpr float kInvShort = 1.0f / 32768.0f;
-                if (channels == 1) {
-                    for (size_t f = 0; f < frames; ++f) {
-                        const float v = static_cast<float>(raw[f]) * kInvShort;
-                        pcm_ptr->stereo_samples[f * 2] = v;
-                        pcm_ptr->stereo_samples[f * 2 + 1] = v;
-                    }
-                } else {
-                    for (size_t f = 0; f < frames; ++f) {
-                        pcm_ptr->stereo_samples[f * 2] = static_cast<float>(raw[f * channels]) * kInvShort;
-                        pcm_ptr->stereo_samples[f * 2 + 1] = static_cast<float>(raw[f * channels + 1]) * kInvShort;
-                    }
-                }
-                env->ReleaseShortArrayElements(pcmInterleaved, raw, JNI_ABORT);
-            }
+    std::string init_key;
+    if (initialAudioKey) {
+        const char* ikchars = env->GetStringUTFChars(initialAudioKey, nullptr);
+        if (ikchars) {
+            init_key = ikchars;
+            env->ReleaseStringUTFChars(initialAudioKey, ikchars);
         }
     }
 
-    const int loaded = static_cast<int>(parsed_charts.size());
+    auto pcm_ptr = convert_jni_pcm(env, pcmInterleaved, sampleRate, channels);
     {
         std::lock_guard<std::mutex> lock(g_import_mutex);
         g_pending_import.charts = std::move(parsed_charts);
+        g_pending_import.audio_keys = std::move(parsed_audio_keys);
+        g_pending_import.initial_audio_key = std::move(init_key);
         g_pending_import.audio = std::move(pcm_ptr);
         g_pending_import.ready = true;
     }
-    return loaded;
+
+    jintArray out = env->NewIntArray(static_cast<jsize>(accepted_indices.size()));
+    if (out && !accepted_indices.empty()) {
+        env->SetIntArrayRegion(out, 0, static_cast<jsize>(accepted_indices.size()), accepted_indices.data());
+    }
+    return out;
 }

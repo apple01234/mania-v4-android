@@ -90,7 +90,8 @@ export function parseOsuText(
   text: string,
   options?: { id?: string; source?: "osu" | "osz"; audioUrl?: string; backgroundUrl?: string }
 ): { chart: ManiaChart; audioFilename: string; backgroundFilename: string } {
-  const lines = text.replace(/\r\n/g, "\n").split("\n");
+  const cleanText = text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
+  const lines = cleanText.replace(/\r\n/g, "\n").split("\n");
   let section = "";
 
   let mode = 3;
@@ -230,16 +231,27 @@ function guessMime(filename: string): string {
   return "application/octet-stream";
 }
 
+function normalizeZipPath(p: string): string {
+  return p.replace(/\\/g, "/").replace(/^\/+/, "").replace(/^\.\//, "").trim();
+}
+
 export async function parseImportedFiles(files: FileList | File[]): Promise<ManiaChart[]> {
   const fileArr = Array.from(files);
   const imported: ManiaChart[] = [];
 
-  // Allow pairing a standalone .osu with an audio file dropped together
-  let looseAudioUrl: string | undefined;
+  // Map every dropped loose audio file by lowercase filename so multi-.osu + multi-audio drops match per pattern
+  const looseAudioByName = new Map<string, string>();
+  let fallbackLooseAudioUrl: string | undefined;
   for (const f of fileArr) {
-    if (/\.(mp3|ogg|wav|m4a)$/i.test(f.name)) {
-      looseAudioUrl = URL.createObjectURL(f);
-      break;
+    if (/\.(mp3|ogg|wav|m4a|aac|flac)$/i.test(f.name)) {
+      const url = URL.createObjectURL(f);
+      const base = normalizeZipPath(f.name).split("/").pop()?.toLowerCase() ?? f.name.toLowerCase();
+      if (!looseAudioByName.has(base)) {
+        looseAudioByName.set(base, url);
+      }
+      if (!fallbackLooseAudioUrl) {
+        fallbackLooseAudioUrl = url;
+      }
     }
   }
 
@@ -247,58 +259,82 @@ export async function parseImportedFiles(files: FileList | File[]): Promise<Mani
     const lower = file.name.toLowerCase();
     if (lower.endsWith(".osu")) {
       const text = await file.text();
-      const { chart } = parseOsuText(text, {
-        source: "osu",
-        audioUrl: looseAudioUrl,
-      });
-      imported.push(chart);
+      const parsed = parseOsuText(text, { source: "osu" });
+      const wantedName = normalizeZipPath(parsed.audioFilename).split("/").pop()?.toLowerCase() ?? "";
+      parsed.chart.audioUrl =
+        (wantedName ? looseAudioByName.get(wantedName) : undefined) ??
+        (looseAudioByName.size === 1 ? fallbackLooseAudioUrl : undefined);
+      imported.push(parsed.chart);
     } else if (lower.endsWith(".osz") || lower.endsWith(".zip")) {
       const buf = await file.arrayBuffer();
       const entries = await extractZipEntries(buf);
       const decoder = new TextDecoder("utf-8");
 
-      const findEntry = (targetName: string): Uint8Array | undefined => {
-        if (!targetName) return undefined;
-        const direct = entries.get(targetName);
-        if (direct) return direct;
-        const needle = targetName.toLowerCase();
-        for (const [k, v] of entries.entries()) {
-          if (k.toLowerCase() === needle || k.toLowerCase().endsWith("/" + needle)) {
-            return v;
-          }
+      // Normalize all ZIP paths once for fast, accurate per-pattern asset resolution
+      const normalizedEntries: Array<{ key: string; norm: string; lower: string; baseLower: string; data: Uint8Array }> = [];
+      for (const [k, v] of entries.entries()) {
+        const norm = normalizeZipPath(k);
+        const lowerPath = norm.toLowerCase();
+        const slashIdx = lowerPath.lastIndexOf("/");
+        const baseLower = slashIdx >= 0 ? lowerPath.slice(slashIdx + 1) : lowerPath;
+        normalizedEntries.push({ key: k, norm, lower: lowerPath, baseLower, data: v });
+      }
+
+      const resolveEntry = (targetName: string, osuDirLower: string) => {
+        const cleanTarget = normalizeZipPath(targetName).toLowerCase();
+        if (!cleanTarget) return undefined;
+
+        // 1. Exact path relative to the .osu entry's own folder (prevents collisions in multi-song packs)
+        if (osuDirLower) {
+          const relCandidate = `${osuDirLower}/${cleanTarget}`;
+          const relHit = normalizedEntries.find((e) => e.lower === relCandidate);
+          if (relHit) return relHit;
         }
-        return undefined;
+
+        // 2. Exact path from ZIP root
+        const exactHit = normalizedEntries.find((e) => e.lower === cleanTarget);
+        if (exactHit) return exactHit;
+
+        // 3. Suffix match (e.g. AudioFilename has filename only inside a single subfolder)
+        const targetBase = cleanTarget.includes("/")
+          ? cleanTarget.slice(cleanTarget.lastIndexOf("/") + 1)
+          : cleanTarget;
+        if (osuDirLower) {
+          const sameDirBase = normalizedEntries.find(
+            (e) => e.lower.startsWith(`${osuDirLower}/`) && e.baseLower === targetBase
+          );
+          if (sameDirBase) return sameDirBase;
+        }
+        return normalizedEntries.find((e) => e.baseLower === targetBase);
       };
 
-      const osuEntries = Array.from(entries.entries()).filter(([name]) =>
-        name.toLowerCase().endsWith(".osu")
-      );
+      const osuEntries = normalizedEntries.filter((e) => e.lower.endsWith(".osu"));
       if (osuEntries.length === 0) {
         throw new Error(".osz 압축 안에서 .osu 채보 파일을 찾지 못했어요.");
       }
 
-      // Cache created blob URLs per archive asset
+      // Cache blob URLs by the RESOLVED archive entry path (never by bare asset name)
       const urlCache = new Map<string, string>();
-      const getAssetUrl = (assetName: string): string | undefined => {
-        if (!assetName) return undefined;
-        const key = assetName.toLowerCase();
-        if (urlCache.has(key)) return urlCache.get(key);
-        const bytes = findEntry(assetName);
-        if (!bytes) return undefined;
-        const copy = new Uint8Array(bytes.byteLength);
-        copy.set(bytes);
-        const url = URL.createObjectURL(new Blob([copy], { type: guessMime(assetName) }));
-        urlCache.set(key, url);
+      const getAssetUrl = (assetName: string, osuDirLower: string): string | undefined => {
+        const hit = resolveEntry(assetName, osuDirLower);
+        if (!hit) return undefined;
+        if (urlCache.has(hit.lower)) return urlCache.get(hit.lower);
+        const copy = new Uint8Array(hit.data.byteLength);
+        copy.set(hit.data);
+        const url = URL.createObjectURL(new Blob([copy], { type: guessMime(hit.norm) }));
+        urlCache.set(hit.lower, url);
         return url;
       };
 
-      for (const [entryName, data] of osuEntries) {
+      for (const osuEntry of osuEntries) {
         try {
-          const text = decoder.decode(data);
+          const text = decoder.decode(osuEntry.data);
+          const slashIdx = osuEntry.lower.lastIndexOf("/");
+          const osuDirLower = slashIdx >= 0 ? osuEntry.lower.slice(0, slashIdx) : "";
           const firstPass = parseOsuText(text, { source: "osz" });
-          const audioUrl = getAssetUrl(firstPass.audioFilename);
-          const backgroundUrl = getAssetUrl(firstPass.backgroundFilename);
-          firstPass.chart.id = `osz-${file.name}-${entryName}-${Date.now()}`;
+          const audioUrl = getAssetUrl(firstPass.audioFilename, osuDirLower);
+          const backgroundUrl = getAssetUrl(firstPass.backgroundFilename, osuDirLower);
+          firstPass.chart.id = `osz-${file.name}-${osuEntry.norm}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
           firstPass.chart.audioUrl = audioUrl;
           firstPass.chart.backgroundUrl = backgroundUrl;
           imported.push(firstPass.chart);

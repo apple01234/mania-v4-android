@@ -26,6 +26,8 @@ export class ManiaAudioEngine {
   private pausedSongMs = 0;
   private isPlaying = false;
   private isPaused = false;
+  private playToken = 0;
+  private disposed = false;
   private synthSchedulerId: number | null = null;
   private nextSynthStep = 0;
   private currentChart: ManiaChart | null = null;
@@ -87,6 +89,8 @@ export class ManiaAudioEngine {
 
   public async startChart(chart: ManiaChart, bgmVolume: number, sfxVolume: number): Promise<void> {
     this.stop();
+    if (this.disposed) return;
+    const token = ++this.playToken;
     const ctx = this.ensureContext();
     this.setVolumes(bgmVolume, sfxVolume);
     this.currentChart = chart;
@@ -98,10 +102,14 @@ export class ManiaAudioEngine {
         let buffer = this.decodedCache.get(chart.audioUrl);
         if (!buffer) {
           const resp = await fetch(chart.audioUrl);
+          if (this.disposed || token !== this.playToken) return;
           const arr = await resp.arrayBuffer();
+          if (this.disposed || token !== this.playToken) return;
           buffer = await ctx.decodeAudioData(arr);
+          if (this.disposed || token !== this.playToken) return;
           this.decodedCache.set(chart.audioUrl, buffer);
         }
+        if (this.disposed || token !== this.playToken) return;
         const src = ctx.createBufferSource();
         src.buffer = buffer;
         src.connect(this.bgmGain!);
@@ -112,10 +120,12 @@ export class ManiaAudioEngine {
         this.syncClockAnchor();
         return;
       } catch {
+        if (this.disposed || token !== this.playToken) return;
         // Fallback to procedural synth
       }
     }
 
+    if (this.disposed || token !== this.playToken) return;
     this.startCtxTime = ctx.currentTime + 0.06;
     this.isPlaying = true;
     this.nextSynthStep = 0;
@@ -204,6 +214,7 @@ export class ManiaAudioEngine {
   }
 
   public stop(): void {
+    this.playToken++;
     this.isPlaying = false;
     this.isPaused = false;
     this.stopSynthScheduler();
@@ -216,6 +227,17 @@ export class ManiaAudioEngine {
       this.activeBufferSource.disconnect();
       this.activeBufferSource = null;
     }
+  }
+
+  public dispose(): void {
+    this.disposed = true;
+    this.stop();
+    if (this.ctx && this.ctx.state !== "closed") {
+      this.ctx.close().catch(() => {});
+    }
+    this.ctx = null;
+    this.bgmGain = null;
+    this.sfxGain = null;
   }
 
   public playHitSound(lane: number, isRelease = false): void {

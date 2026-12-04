@@ -44,11 +44,13 @@ import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipInputStream;
 
@@ -78,6 +80,10 @@ public class ManiaActivity extends Activity {
     }
 
     private final ExecutorService importExecutor = Executors.newSingleThreadExecutor();
+    private final Object audioStateLock = new Object();
+    private final AtomicInteger trackSelectSeq = new AtomicInteger(0);
+    private List<File> importedTrackAudioFiles = new ArrayList<>();
+    private final LinkedHashMap<String, DecodedPcm> decodedAudioCache = new LinkedHashMap<>(4, 0.75f, true);
     private ManiaGLView glView;
     private LinearLayout topBar;
     private FrameLayout settingsOverlay;
@@ -134,10 +140,19 @@ public class ManiaActivity extends Activity {
     );
     private static native void nativeRestartTrack();
     private static native void nativeSelectTrack(int index);
+    private static native boolean nativeIsTrackAudioReady(int index);
+    private static native void nativeSelectTrackWithAudio(
+            int index,
+            short[] pcmInterleaved,
+            int sampleRate,
+            int channels
+    );
     private static native int nativeGetCurrentTrackIndex();
     private static native String[] nativeGetTrackTitles();
-    private static native int nativeOnBeatmapImported(
+    private static native int[] nativeOnBeatmapImported(
             String[] osuTexts,
+            String[] audioKeys,
+            String initialAudioKey,
             short[] pcmInterleaved,
             int sampleRate,
             int channels
@@ -791,16 +806,87 @@ public class ManiaActivity extends Activity {
             item.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
             item.setPadding(dp(12), dp(9), dp(12), dp(9));
             styleChoiceButton(item, active);
-            item.setOnClickListener(v -> {
-                nativeSelectTrack(idx);
-                refreshTrackListUI();
-                showToast("선택한 채보로 변경했어요.");
-            });
+            item.setOnClickListener(v -> selectTrackFromUI(idx));
             LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
             lp.bottomMargin = dp(6);
             trackListContainer.addView(item, lp);
         }
+    }
+
+    private File getImportedAudioForTrack(int idx) {
+        synchronized (audioStateLock) {
+            if (idx >= 0 && idx < importedTrackAudioFiles.size()) {
+                return importedTrackAudioFiles.get(idx);
+            }
+            return null;
+        }
+    }
+
+    private DecodedPcm getCachedPcm(String key) {
+        synchronized (audioStateLock) {
+            return decodedAudioCache.get(key);
+        }
+    }
+
+    private void putCachedPcm(String key, DecodedPcm pcm) {
+        if (key == null || key.isEmpty() || pcm == null || pcm.samples == null) return;
+        synchronized (audioStateLock) {
+            decodedAudioCache.put(key, pcm);
+            // Keep at most 3 decoded songs (~40 MB max) in Java cache for instant re-switching
+            while (decodedAudioCache.size() > 3) {
+                String oldestKey = decodedAudioCache.keySet().iterator().next();
+                decodedAudioCache.remove(oldestKey);
+            }
+        }
+    }
+
+    private void selectTrackFromUI(final int idx) {
+        final int seq = trackSelectSeq.incrementAndGet();
+        final File targetAudio = getImportedAudioForTrack(idx);
+
+        if (targetAudio == null || !targetAudio.exists() || nativeIsTrackAudioReady(idx)) {
+            nativeSelectTrack(idx);
+            refreshTrackListUI();
+            showToast("선택한 채보로 변경했어요.");
+            return;
+        }
+
+        final String audioKey = targetAudio.getAbsolutePath();
+        DecodedPcm cached = getCachedPcm(audioKey);
+        if (cached != null && cached.samples != null && cached.samples.length > 0) {
+            nativeSelectTrackWithAudio(idx, cached.samples, cached.sampleRate, cached.channels);
+            refreshTrackListUI();
+            showToast("선택한 채보와 음원으로 변경했어요.");
+            return;
+        }
+
+        showToast("곡 음원을 불러오는 중...");
+        importExecutor.execute(() -> {
+            DecodedPcm decoded = null;
+            try {
+                decoded = decodeAudioToPcm(targetAudio);
+            } catch (Exception e) {
+                Log.w(TAG, "Per-track audio decode failed, falling back to synth", e);
+            }
+            if (seq != trackSelectSeq.get()) {
+                return;
+            }
+            if (decoded != null && decoded.samples != null && decoded.samples.length > 0) {
+                putCachedPcm(audioKey, decoded);
+                nativeSelectTrackWithAudio(idx, decoded.samples, decoded.sampleRate, decoded.channels);
+                runOnUiThread(() -> {
+                    refreshTrackListUI();
+                    showToast("선택한 채보와 음원으로 변경했어요.");
+                });
+            } else {
+                nativeSelectTrackWithAudio(idx, null, 0, 0);
+                runOnUiThread(() -> {
+                    refreshTrackListUI();
+                    showToast("채보로 변경했어요 (음원 디코딩 불가로 신스 재생).");
+                });
+            }
+        });
     }
 
     private void openSettingsOverlay() {
@@ -1072,6 +1158,7 @@ public class ManiaActivity extends Activity {
     }
 
     private void handleBeatmapUri(final Uri uri) {
+        trackSelectSeq.incrementAndGet();
         showToast("채보를 불러오는 중...");
         importExecutor.execute(() -> {
             try {
@@ -1092,8 +1179,23 @@ public class ManiaActivity extends Activity {
                     importOszArchive(uri);
                 } else {
                     String osuText = new String(rawBytes, StandardCharsets.UTF_8);
-                    int loaded = nativeOnBeatmapImported(new String[]{osuText}, null, 0, 0);
-                    if (loaded > 0) {
+                    int[] accepted = nativeOnBeatmapImported(
+                            new String[]{osuText},
+                            new String[]{""},
+                            "",
+                            null,
+                            0,
+                            0
+                    );
+                    if (accepted != null && accepted.length > 0) {
+                        synchronized (audioStateLock) {
+                            importedTrackAudioFiles = new ArrayList<>();
+                            importedTrackAudioFiles.add(null);
+                            decodedAudioCache.clear();
+                        }
+                        runOnUiThread(() -> {
+                            if (settingsVisible) refreshTrackListUI();
+                        });
                         showToast(".osu 채보 불러오기 완료!");
                     } else {
                         showToast("유효한 .osu 채보가 아니에요.");
@@ -1104,6 +1206,24 @@ public class ManiaActivity extends Activity {
                 showToast("채보 불러오기에 실패했어요.");
             }
         });
+    }
+
+    private static final class OsuEntry {
+        final String text;
+        final String dirLower;
+
+        OsuEntry(String text, String dirLower) {
+            this.text = text;
+            this.dirLower = dirLower;
+        }
+    }
+
+    private static String normalizeZipPath(String raw) {
+        if (raw == null) return "";
+        String s = raw.replace('\\', '/').trim();
+        while (s.startsWith("/")) s = s.substring(1);
+        while (s.startsWith("./")) s = s.substring(2);
+        return s;
     }
 
     private void importOszArchive(Uri uri) throws Exception {
@@ -1121,9 +1241,11 @@ public class ManiaActivity extends Activity {
             cacheDir.mkdirs();
         }
 
-        List<String> osu4k = new ArrayList<>();
-        List<String> osuOther = new ArrayList<>();
-        Map<String, File> audioFiles = new HashMap<>();
+        List<OsuEntry> osu4k = new ArrayList<>();
+        List<OsuEntry> osuOther = new ArrayList<>();
+        Map<String, File> audioByRelPath = new LinkedHashMap<>();
+        Map<String, File> audioByBaseName = new LinkedHashMap<>();
+        int audioCounter = 0;
 
         try (InputStream is = getContentResolver().openInputStream(uri);
              ZipInputStream zis = new ZipInputStream(is)) {
@@ -1134,65 +1256,139 @@ public class ManiaActivity extends Activity {
                     zis.closeEntry();
                     continue;
                 }
-                String baseName = new File(entry.getName()).getName();
-                String lower = baseName.toLowerCase(Locale.ROOT);
+                String normPath = normalizeZipPath(entry.getName());
+                String normLower = normPath.toLowerCase(Locale.ROOT);
+                int slashIdx = normLower.lastIndexOf('/');
+                String dirLower = slashIdx >= 0 ? normLower.substring(0, slashIdx) : "";
+                String baseName = slashIdx >= 0 ? normPath.substring(slashIdx + 1) : normPath;
+                String baseLower = baseName.toLowerCase(Locale.ROOT);
 
-                if (lower.endsWith(".osu")) {
+                if (baseLower.endsWith(".osu")) {
                     ByteArrayOutputStream baos = new ByteArrayOutputStream();
                     int n;
                     while ((n = zis.read(buf)) > 0) {
                         baos.write(buf, 0, n);
                     }
                     String text = baos.toString(StandardCharsets.UTF_8.name());
+                    OsuEntry parsed = new OsuEntry(text, dirLower);
                     if (is4kBeatmap(text)) {
-                        osu4k.add(text);
+                        osu4k.add(parsed);
                     } else {
-                        osuOther.add(text);
+                        osuOther.add(parsed);
                     }
-                } else if (lower.endsWith(".mp3") || lower.endsWith(".ogg")
-                        || lower.endsWith(".wav") || lower.endsWith(".m4a")
-                        || lower.endsWith(".aac") || lower.endsWith(".flac")) {
-                    File outFile = new File(cacheDir, baseName);
+                } else if (baseLower.endsWith(".mp3") || baseLower.endsWith(".ogg")
+                        || baseLower.endsWith(".wav") || baseLower.endsWith(".m4a")
+                        || baseLower.endsWith(".aac") || baseLower.endsWith(".flac")) {
+                    // Unique on-disk name prevents subfolder collisions (e.g. song1/audio.mp3 vs song2/audio.mp3)
+                    String safeBase = baseName.replaceAll("[^a-zA-Z0-9._-]", "_");
+                    File outFile = new File(cacheDir, "a" + (audioCounter++) + "_" + safeBase);
                     try (FileOutputStream fos = new FileOutputStream(outFile)) {
                         int n;
                         while ((n = zis.read(buf)) > 0) {
                             fos.write(buf, 0, n);
                         }
                     }
-                    audioFiles.put(lower, outFile);
+                    audioByRelPath.put(normLower, outFile);
+                    if (!audioByBaseName.containsKey(baseLower)) {
+                        audioByBaseName.put(baseLower, outFile);
+                    }
                 }
                 zis.closeEntry();
             }
         }
 
-        List<String> chosen = !osu4k.isEmpty() ? osu4k : osuOther;
+        List<OsuEntry> chosen = !osu4k.isEmpty() ? osu4k : osuOther;
         if (chosen.isEmpty()) {
             showToast(".osz 안에 .osu 채보가 없어요.");
             return;
         }
 
-        File matchedAudio = findMatchingAudio(chosen.get(0), audioFiles);
-        DecodedPcm pcm = null;
-        if (matchedAudio != null) {
-            try {
-                pcm = decodeAudioToPcm(matchedAudio);
-            } catch (Exception e) {
-                Log.w(TAG, "Audio decode fallback to synth", e);
+        // Resolve EACH pattern's own matching audio file independently
+        String[] osuArray = new String[chosen.size()];
+        String[] audioKeys = new String[chosen.size()];
+        List<File> matchedPerChart = new ArrayList<>(chosen.size());
+        Map<String, Boolean> distinctAudioPaths = new HashMap<>();
+
+        for (int i = 0; i < chosen.size(); i++) {
+            OsuEntry oe = chosen.get(i);
+            osuArray[i] = oe.text;
+            File matched = findMatchingAudio(oe.text, oe.dirLower, audioByRelPath, audioByBaseName);
+            matchedPerChart.add(matched);
+            if (matched != null) {
+                String abs = matched.getAbsolutePath();
+                audioKeys[i] = abs;
+                distinctAudioPaths.put(abs, Boolean.TRUE);
+            } else {
+                audioKeys[i] = "";
             }
         }
 
-        String[] osuArray = chosen.toArray(new String[0]);
-        int loaded;
-        if (pcm != null && pcm.samples != null && pcm.samples.length > 0) {
-            loaded = nativeOnBeatmapImported(osuArray, pcm.samples, pcm.sampleRate, pcm.channels);
-        } else {
-            loaded = nativeOnBeatmapImported(osuArray, null, 0, 0);
+        // Decode initial track's audio immediately
+        File firstAudio = matchedPerChart.get(0);
+        String initialAudioKey = firstAudio != null ? firstAudio.getAbsolutePath() : "";
+        DecodedPcm firstPcm = null;
+        if (firstAudio != null) {
+            try {
+                firstPcm = decodeAudioToPcm(firstAudio);
+            } catch (Exception e) {
+                Log.w(TAG, "Initial audio decode fallback to synth", e);
+            }
         }
 
-        if (loaded > 0) {
-            String msg = (pcm != null && pcm.samples != null)
-                    ? (loaded + "개 채보 + 음원 불러오기 완료!")
-                    : (loaded + "개 채보 불러오기 완료!");
+        int[] accepted;
+        if (firstPcm != null && firstPcm.samples != null && firstPcm.samples.length > 0) {
+            accepted = nativeOnBeatmapImported(
+                    osuArray, audioKeys, initialAudioKey,
+                    firstPcm.samples, firstPcm.sampleRate, firstPcm.channels
+            );
+        } else {
+            accepted = nativeOnBeatmapImported(osuArray, audioKeys, "", null, 0, 0);
+        }
+
+        if (accepted != null && accepted.length > 0) {
+            List<File> alignedFiles = new ArrayList<>(accepted.length);
+            for (int origIdx : accepted) {
+                alignedFiles.add(
+                        (origIdx >= 0 && origIdx < matchedPerChart.size())
+                                ? matchedPerChart.get(origIdx)
+                                : null
+                );
+            }
+            synchronized (audioStateLock) {
+                importedTrackAudioFiles = alignedFiles;
+                decodedAudioCache.clear();
+            }
+            if (firstPcm != null && firstPcm.samples != null && !initialAudioKey.isEmpty()) {
+                putCachedPcm(initialAudioKey, firstPcm);
+            }
+
+            // Edge case: if original index 0 failed to parse and accepted[0] uses a different song, decode it now
+            File actualFirstAudio = alignedFiles.get(0);
+            if (actualFirstAudio != null && !actualFirstAudio.getAbsolutePath().equals(initialAudioKey)) {
+                try {
+                    DecodedPcm altPcm = decodeAudioToPcm(actualFirstAudio);
+                    if (altPcm != null && altPcm.samples != null && altPcm.samples.length > 0) {
+                        putCachedPcm(actualFirstAudio.getAbsolutePath(), altPcm);
+                        nativeSelectTrackWithAudio(0, altPcm.samples, altPcm.sampleRate, altPcm.channels);
+                    }
+                } catch (Exception e) {
+                    Log.w(TAG, "Fallback first track decode failed", e);
+                }
+            }
+
+            runOnUiThread(() -> {
+                if (settingsVisible) refreshTrackListUI();
+            });
+
+            int audioCnt = distinctAudioPaths.size();
+            String msg;
+            if (audioCnt > 1) {
+                msg = accepted.length + "개 채보 + " + audioCnt + "개 곡 음원 불러오기 완료!";
+            } else if (audioCnt == 1) {
+                msg = accepted.length + "개 채보 + 음원 불러오기 완료!";
+            } else {
+                msg = accepted.length + "개 채보 불러오기 완료!";
+            }
             showToast(msg);
         } else {
             showToast("채보를 파싱하지 못했어요.");
@@ -1202,7 +1398,8 @@ public class ManiaActivity extends Activity {
     private static boolean is4kBeatmap(String text) {
         boolean isMania = false;
         boolean is4k = false;
-        String[] lines = text.split("\\r?\\n");
+        String clean = (!text.isEmpty() && text.charAt(0) == '\uFEFF') ? text.substring(1) : text;
+        String[] lines = clean.split("\\r?\\n");
         for (String raw : lines) {
             String line = raw.trim();
             if (line.equals("[HitObjects]")) break;
@@ -1216,19 +1413,62 @@ public class ManiaActivity extends Activity {
         return isMania && is4k;
     }
 
-    private static File findMatchingAudio(String osuText, Map<String, File> audioFiles) {
-        if (audioFiles.isEmpty()) return null;
-        String[] lines = osuText.split("\\r?\\n");
+    private static File findMatchingAudio(
+            String osuText,
+            String osuDirLower,
+            Map<String, File> audioByRelPath,
+            Map<String, File> audioByBaseName
+    ) {
+        if (audioByRelPath.isEmpty()) return null;
+
+        String wantedRaw = "";
+        String clean = (!osuText.isEmpty() && osuText.charAt(0) == '\uFEFF') ? osuText.substring(1) : osuText;
+        String[] lines = clean.split("\\r?\\n");
         for (String raw : lines) {
             String line = raw.trim();
+            if (line.equals("[HitObjects]")) break;
             if (line.startsWith("AudioFilename:")) {
-                String name = line.substring(14).trim().toLowerCase(Locale.ROOT);
-                File exact = audioFiles.get(name);
-                if (exact != null) return exact;
+                wantedRaw = line.substring(14).trim();
                 break;
             }
         }
-        return audioFiles.values().iterator().next();
+
+        String wantedNorm = normalizeZipPath(wantedRaw).toLowerCase(Locale.ROOT);
+        if (!wantedNorm.isEmpty()) {
+            // 1. Exact path relative to this .osu's own folder
+            if (osuDirLower != null && !osuDirLower.isEmpty()) {
+                File relHit = audioByRelPath.get(osuDirLower + "/" + wantedNorm);
+                if (relHit != null) return relHit;
+            }
+            // 2. Exact path from ZIP root
+            File exactHit = audioByRelPath.get(wantedNorm);
+            if (exactHit != null) return exactHit;
+
+            // 3. Same folder basename match
+            int slashIdx = wantedNorm.lastIndexOf('/');
+            String wantedBase = slashIdx >= 0 ? wantedNorm.substring(slashIdx + 1) : wantedNorm;
+            if (osuDirLower != null && !osuDirLower.isEmpty()) {
+                String prefix = osuDirLower + "/";
+                for (Map.Entry<String, File> entry : audioByRelPath.entrySet()) {
+                    String k = entry.getKey();
+                    if (k.startsWith(prefix)) {
+                        int s = k.lastIndexOf('/');
+                        String b = s >= 0 ? k.substring(s + 1) : k;
+                        if (b.equals(wantedBase)) return entry.getValue();
+                    }
+                }
+            }
+
+            // 4. Archive-wide basename match
+            File baseHit = audioByBaseName.get(wantedBase);
+            if (baseHit != null) return baseHit;
+        }
+
+        // Fallback only when AudioFilename is absent or missing in archive
+        if (audioByRelPath.size() == 1) {
+            return audioByRelPath.values().iterator().next();
+        }
+        return null;
     }
 
     private static final class DecodedPcm {

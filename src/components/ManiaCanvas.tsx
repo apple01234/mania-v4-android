@@ -346,7 +346,7 @@ export default function ManiaCanvas({ chart, settings, onFinish, onExit }: Mania
       cancelAnimationFrame(rafId);
       window.removeEventListener("keydown", onKeyDown);
       window.removeEventListener("keyup", onKeyUp);
-      audio.stop();
+      audio.dispose();
     };
   }, [chart, runKey, onFinish, togglePause, spawnBurst]);
 

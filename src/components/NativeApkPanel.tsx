@@ -5,11 +5,11 @@ const BUILD_CMDS = `# 1) Android Studio / Gradle로 바로 APK 빌드
 cd native-android
 gradle assembleRelease
 
-# 생성된 고성능 APK 위치 (v1.3.0)
+# 생성된 고성능 APK 위치 (v1.3.1)
 # native-android/app/build/outputs/apk/release/MANIA-V4-4K-portrait-release.apk`;
 
 const REPO_URL = "https://github.com/apple01234/mania-v4-android";
-const RELEASE_URL = "https://github.com/apple01234/mania-v4-android/releases/tag/v1.3.0";
+const RELEASE_URL = "https://github.com/apple01234/mania-v4-android/releases/tag/v1.3.1";
 
 const MODULES = [
   {
@@ -48,7 +48,7 @@ export default function NativeApkPanel() {
       <div className="p-3.5 rounded-xl bg-emerald-500/10 border border-emerald-500/30 space-y-2">
         <div className="flex items-center gap-2 text-emerald-300 font-bold text-xs">
           <CheckCircle2 className="w-4 h-4 shrink-0" aria-hidden="true" />
-          <span>C++20 Android APK v1.3.0 (한글 설정창 · 불러오기 · 서클 노트)</span>
+          <span>C++20 Android APK v1.3.1 (패턴별 음원 전환 수정 · 한글 설정창 · 서클 노트)</span>
         </div>
         <p className="text-xs text-slate-300 leading-relaxed">
           상단 <strong className="text-white">⚙ 설정</strong> 버튼으로 게임을 잠시 멈추고 배속·싱크·판정선 높이·서클/바형 스킨·테마·음량·업스크롤·AUTO·곡 선택을 바로 조절할 수 있고,{" "}
