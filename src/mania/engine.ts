@@ -23,6 +23,7 @@ export interface HitWindows {
 export interface LaneFeedback {
   pressed: boolean;
   flashAlpha: number; // 0..1 hit flare
+  pressAnim: number; // 0..1 smooth receptor compression
   lastJudgment: JudgmentKind | null;
 }
 
@@ -36,6 +37,10 @@ export interface EngineSnapshot {
   lastJudgment: JudgmentKind | null;
   lastJudgmentTime: number;
   lastDeltaMs: number;
+  meanOffsetMs: number;
+  offsetSampleCount: number;
+  earlyCount: number;
+  lateCount: number;
   hitErrors: HitErrorSample[];
   finished: boolean;
   failed: boolean;
@@ -108,18 +113,27 @@ export class ManiaEngine {
   private lastJudgment: JudgmentKind | null = null;
   private lastJudgmentTime = -10000;
   private lastDeltaMs = 0;
+  private totalOffsetMs = 0;
+  private offsetSampleCount = 0;
+  private earlyCount = 0;
+  private lateCount = 0;
   private hitErrors: HitErrorSample[] = [];
+  private firstActiveIdx = 0;
   private finished = false;
   private failed = false;
   private autoPlay: boolean;
   private noFail: boolean;
   private onHitAudio?: (lane: number, isRelease: boolean) => void;
 
+  // Reusable snapshot object to eliminate per-frame GC allocations
+  private snapshotCache: EngineSnapshot;
+
   constructor(
     chart: ManiaChart,
     options: {
       autoPlay: boolean;
       noFail: boolean;
+      mirrorMode?: boolean;
       onHitAudio?: (lane: number, isRelease: boolean) => void;
     }
   ) {
@@ -128,34 +142,70 @@ export class ManiaEngine {
     this.autoPlay = options.autoPlay;
     this.noFail = options.noFail;
     this.onHitAudio = options.onHitAudio;
+    const mirror = Boolean(options.mirrorMode);
 
-    this.notes = chart.notes.map((n) => ({
-      ...n,
-      state: "pending",
-    }));
+    this.notes = chart.notes.map((n) => {
+      const safeTime = Math.max(0, n.time);
+      const safeEnd = Math.max(safeTime, n.endTime);
+      return {
+        ...n,
+        lane: mirror ? ((3 - n.lane) as 0 | 1 | 2 | 3) : n.lane,
+        time: safeTime,
+        endTime: safeEnd,
+        isHold: safeEnd > safeTime,
+        state: "pending" as const,
+      };
+    });
 
-    // Tap = 1 judgment, Hold (LN) = 2 judgments (head + tail)
+    if (mirror) {
+      this.notes.sort((a, b) => a.time - b.time || a.lane - b.lane);
+    }
+
     this.totalJudgementsExpected = Math.max(
       1,
       this.notes.reduce((sum, n) => sum + (n.isHold ? 2 : 1), 0)
     );
 
     this.lanes = [
-      { pressed: false, flashAlpha: 0, lastJudgment: null },
-      { pressed: false, flashAlpha: 0, lastJudgment: null },
-      { pressed: false, flashAlpha: 0, lastJudgment: null },
-      { pressed: false, flashAlpha: 0, lastJudgment: null },
+      { pressed: false, flashAlpha: 0, pressAnim: 0, lastJudgment: null },
+      { pressed: false, flashAlpha: 0, pressAnim: 0, lastJudgment: null },
+      { pressed: false, flashAlpha: 0, pressAnim: 0, lastJudgment: null },
+      { pressed: false, flashAlpha: 0, pressAnim: 0, lastJudgment: null },
     ];
+
+    this.snapshotCache = {
+      score: 0,
+      accuracy: 100,
+      combo: 0,
+      maxCombo: 0,
+      hp: 100,
+      counts: this.counts,
+      lastJudgment: null,
+      lastJudgmentTime: -10000,
+      lastDeltaMs: 0,
+      meanOffsetMs: 0,
+      offsetSampleCount: 0,
+      earlyCount: 0,
+      lateCount: 0,
+      hitErrors: this.hitErrors,
+      finished: false,
+      failed: false,
+    };
+  }
+
+  public getFirstActiveIndex(): number {
+    return this.firstActiveIdx;
   }
 
   public pressLane(lane: 0 | 1 | 2 | 3, songTimeMs: number): void {
     if (this.finished || this.failed) return;
     this.lanes[lane].pressed = true;
+    this.lanes[lane].pressAnim = 1;
     if (this.autoPlay) return;
 
-    // Find earliest pending note in this lane within miss window
     let target: RuntimeNote | null = null;
-    for (const note of this.notes) {
+    for (let i = this.firstActiveIdx; i < this.notes.length; i++) {
+      const note = this.notes[i];
       if (note.lane !== lane || note.state !== "pending") continue;
       const delta = songTimeMs - note.time;
       if (delta < -this.windows.miss) break;
@@ -174,7 +224,6 @@ export class ManiaEngine {
       target.state = "missed";
       this.recordJudgment("MISS", delta, songTimeMs, lane);
       if (target.isHold) {
-        // Missed LN head also drops tail
         this.recordJudgment("MISS", delta, songTimeMs, lane);
       }
       return;
@@ -182,22 +231,17 @@ export class ManiaEngine {
 
     this.onHitAudio?.(lane, false);
     this.recordJudgment(judge, delta, songTimeMs, lane);
-    if (target.isHold) {
-      target.state = "holding";
-    } else {
-      target.state = "completed";
-    }
+    target.state = target.isHold ? "holding" : "completed";
   }
 
   public releaseLane(lane: 0 | 1 | 2 | 3, songTimeMs: number): void {
     this.lanes[lane].pressed = false;
     if (this.finished || this.failed || this.autoPlay) return;
 
-    // Check active LN in this lane
-    for (const note of this.notes) {
+    for (let i = this.firstActiveIdx; i < this.notes.length; i++) {
+      const note = this.notes[i];
       if (note.lane === lane && note.state === "holding") {
         const delta = songTimeMs - note.endTime;
-        // osu!mania applies 1.5x leniency to LN tail release
         const absScaled = Math.abs(delta) / 1.5;
         const judge = classifyDelta(absScaled, this.windows);
         note.state = judge === "MISS" ? "missed" : "completed";
@@ -211,28 +255,29 @@ export class ManiaEngine {
   }
 
   public update(songTimeMs: number, dtSec: number): void {
-    // Decay lane flash smoothly
     for (let i = 0; i < 4; i++) {
-      this.lanes[i].flashAlpha = Math.max(0, this.lanes[i].flashAlpha - dtSec * 5.2);
+      const l = this.lanes[i];
+      l.flashAlpha = Math.max(0, l.flashAlpha - dtSec * 5.8);
+      l.pressAnim = l.pressed
+        ? Math.min(1, l.pressAnim + dtSec * 18)
+        : Math.max(0, l.pressAnim - dtSec * 14);
+      if (this.autoPlay) l.pressed = false;
     }
 
     if (this.finished || this.failed) return;
 
-    if (this.autoPlay) {
-      // Reset auto-pressed indicators each frame before checking active holds/taps
-      for (let i = 0; i < 4; i++) this.lanes[i].pressed = false;
+    for (let i = this.firstActiveIdx; i < this.notes.length; i++) {
+      const note = this.notes[i];
+      if (note.state === "completed") continue;
+      if (note.state === "pending" && note.time > songTimeMs + 320) break;
 
-      for (const note of this.notes) {
+      if (this.autoPlay) {
         if (note.state === "pending" && songTimeMs >= note.time) {
           this.onHitAudio?.(note.lane, false);
           this.recordJudgment("MAX", 0, songTimeMs, note.lane);
-          if (note.isHold) {
-            note.state = "holding";
-            this.lanes[note.lane].pressed = true;
-          } else {
-            note.state = "completed";
-            this.lanes[note.lane].pressed = true;
-          }
+          note.state = note.isHold ? "holding" : "completed";
+          this.lanes[note.lane].pressed = true;
+          this.lanes[note.lane].pressAnim = 1;
         } else if (note.state === "holding") {
           if (songTimeMs >= note.endTime) {
             note.state = "completed";
@@ -240,12 +285,11 @@ export class ManiaEngine {
             this.recordJudgment("MAX", 0, songTimeMs, note.lane);
           } else {
             this.lanes[note.lane].pressed = true;
-            this.lanes[note.lane].flashAlpha = 0.75;
+            this.lanes[note.lane].pressAnim = 1;
+            this.lanes[note.lane].flashAlpha = 0.65;
           }
         }
-      }
-    } else {
-      for (const note of this.notes) {
+      } else {
         if (note.state === "pending" && songTimeMs - note.time > this.windows.miss) {
           note.state = "missed";
           this.recordJudgment("MISS", this.windows.miss, songTimeMs, note.lane);
@@ -253,9 +297,7 @@ export class ManiaEngine {
             this.recordJudgment("MISS", this.windows.miss, songTimeMs, note.lane);
           }
         } else if (note.state === "holding") {
-          // Keep visual glow alive while holding
-          this.lanes[note.lane].flashAlpha = Math.max(this.lanes[note.lane].flashAlpha, 0.55);
-          // Overheld past tail window
+          this.lanes[note.lane].flashAlpha = Math.max(this.lanes[note.lane].flashAlpha, 0.5);
           if (songTimeMs - note.endTime > this.windows.miss * 1.5) {
             note.state = "completed";
             this.recordJudgment("100", this.windows.w100, songTimeMs, note.lane);
@@ -264,7 +306,15 @@ export class ManiaEngine {
       }
     }
 
-    // Check song finish
+    while (this.firstActiveIdx < this.notes.length) {
+      const n = this.notes[this.firstActiveIdx];
+      if (n.state === "completed" || (n.state === "missed" && songTimeMs - n.endTime > 260)) {
+        this.firstActiveIdx++;
+      } else {
+        break;
+      }
+    }
+
     if (songTimeMs >= this.chart.durationMs) {
       this.finished = true;
     }
@@ -298,8 +348,14 @@ export class ManiaEngine {
     this.lastDeltaMs = deltaMs;
 
     if (judge !== "MISS") {
+      this.totalOffsetMs += deltaMs;
+      this.offsetSampleCount++;
+      if (judge !== "MAX") {
+        if (deltaMs < 0) this.earlyCount++;
+        else if (deltaMs > 0) this.lateCount++;
+      }
       this.hitErrors.push({ deltaMs, judgment: judge, timestamp: songTimeMs });
-      if (this.hitErrors.length > 28) {
+      if (this.hitErrors.length > 32) {
         this.hitErrors.shift();
       }
     }
@@ -328,21 +384,28 @@ export class ManiaEngine {
     return Math.round((this.weightedScoreSum / maxPossible) * 1_000_000);
   }
 
+  public getMeanOffsetMs(): number {
+    if (this.offsetSampleCount === 0) return 0;
+    return Math.round((this.totalOffsetMs / this.offsetSampleCount) * 10) / 10;
+  }
+
   public getSnapshot(): EngineSnapshot {
-    return {
-      score: this.getScore(),
-      accuracy: this.getAccuracy(),
-      combo: this.combo,
-      maxCombo: this.maxCombo,
-      hp: this.hp,
-      counts: { ...this.counts },
-      lastJudgment: this.lastJudgment,
-      lastJudgmentTime: this.lastJudgmentTime,
-      lastDeltaMs: this.lastDeltaMs,
-      hitErrors: this.hitErrors,
-      finished: this.finished,
-      failed: this.failed,
-    };
+    const s = this.snapshotCache;
+    s.score = this.getScore();
+    s.accuracy = this.getAccuracy();
+    s.combo = this.combo;
+    s.maxCombo = this.maxCombo;
+    s.hp = this.hp;
+    s.lastJudgment = this.lastJudgment;
+    s.lastJudgmentTime = this.lastJudgmentTime;
+    s.lastDeltaMs = this.lastDeltaMs;
+    s.meanOffsetMs = this.getMeanOffsetMs();
+    s.offsetSampleCount = this.offsetSampleCount;
+    s.earlyCount = this.earlyCount;
+    s.lateCount = this.lateCount;
+    s.finished = this.finished;
+    s.failed = this.failed;
+    return s;
   }
 
   public buildResult(): PlayResult {
@@ -354,13 +417,6 @@ export class ManiaEngine {
     else if (acc >= 80) grade = "B";
     else if (acc >= 70) grade = "C";
 
-    const meanOffsetMs =
-      this.hitErrors.length > 0
-        ? Math.round(
-            (this.hitErrors.reduce((s, e) => s + e.deltaMs, 0) / this.hitErrors.length) * 10
-          ) / 10
-        : 0;
-
     return {
       chartId: this.chart.id,
       chartTitle: this.chart.title,
@@ -369,11 +425,13 @@ export class ManiaEngine {
       accuracy: Math.round(acc * 100) / 100,
       maxCombo: this.maxCombo,
       counts: { ...this.counts },
+      earlyCount: this.earlyCount,
+      lateCount: this.lateCount,
       grade,
       fullCombo: this.counts.MISS === 0 && !this.failed,
       failed: this.failed,
       autoPlay: this.autoPlay,
-      meanOffsetMs,
+      meanOffsetMs: this.getMeanOffsetMs(),
       playedAt: new Date().toISOString(),
     };
   }

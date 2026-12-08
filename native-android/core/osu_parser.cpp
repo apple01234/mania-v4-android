@@ -37,6 +37,11 @@ std::vector<std::string> split(const std::string& s, char delim) {
     return out;
 }
 
+struct TimingSection {
+    float time_ms = 0.0f;
+    float bpm = 140.0f;
+};
+
 } // namespace
 
 std::optional<Chart> parse_osu_beatmap(std::string_view content) {
@@ -54,7 +59,7 @@ std::optional<Chart> parse_osu_beatmap(std::string_view content) {
     chart.version = "4K";
 
     std::string section;
-    bool found_bpm = false;
+    std::vector<TimingSection> timing_sections;
     uint32_t note_id = 1;
 
     std::istringstream stream{std::string(content)};
@@ -84,24 +89,33 @@ std::optional<Chart> parse_osu_beatmap(std::string_view content) {
                 if (key == "ArtistUnicode" && !val.empty()) chart.artist = val;
                 if (key == "Version" && !val.empty()) chart.version = val;
             } else if (section == "Difficulty") {
-                if (key == "OverallDifficulty") chart.od = std::clamp(std::strtof(val.c_str(), nullptr), 0.0f, 10.0f);
-                if (key == "HPDrainRate") chart.hp = std::clamp(std::strtof(val.c_str(), nullptr), 0.0f, 10.0f);
+                if (key == "OverallDifficulty") {
+                    const float od = std::strtof(val.c_str(), nullptr);
+                    if (std::isfinite(od)) chart.od = std::clamp(od, 0.0f, 10.0f);
+                }
+                if (key == "HPDrainRate") {
+                    const float hp = std::strtof(val.c_str(), nullptr);
+                    if (std::isfinite(hp)) chart.hp = std::clamp(hp, 0.0f, 10.0f);
+                }
             }
-        } else if (section == "TimingPoints" && !found_bpm) {
+        } else if (section == "TimingPoints") {
             auto parts = split(line, ',');
             if (parts.size() >= 2) {
+                const float tp_time = std::strtof(parts[0].c_str(), nullptr);
                 const float beat_len = std::strtof(parts[1].c_str(), nullptr);
                 const int uninherited = parts.size() >= 7 ? std::atoi(parts[6].c_str()) : 1;
-                if (beat_len > 0.0f && uninherited != 0) {
-                    chart.bpm = std::clamp(60000.0f / beat_len, 40.0f, 400.0f);
-                    found_bpm = true;
+                if (std::isfinite(beat_len) && beat_len > 10.0f && beat_len < 10000.0f && uninherited != 0) {
+                    const float bpm = std::clamp(60000.0f / beat_len, 40.0f, 400.0f);
+                    timing_sections.push_back(TimingSection{std::isfinite(tp_time) ? tp_time : 0.0f, bpm});
                 }
             }
         } else if (section == "HitObjects") {
             auto parts = split(line, ',');
             if (parts.size() < 4) continue;
             const float x = std::strtof(parts[0].c_str(), nullptr);
-            const int32_t time_ms = static_cast<int32_t>(std::lround(std::strtof(parts[2].c_str(), nullptr)));
+            const float raw_time = std::strtof(parts[2].c_str(), nullptr);
+            if (!std::isfinite(x) || !std::isfinite(raw_time)) continue;
+            const int32_t time_ms = std::max<int32_t>(0, static_cast<int32_t>(std::lround(raw_time)));
             const int type = std::atoi(parts[3].c_str());
 
             const int lane_raw = static_cast<int>(std::floor((x * 4.0f) / 512.0f));
@@ -112,9 +126,12 @@ std::optional<Chart> parse_osu_beatmap(std::string_view content) {
             if (is_hold_flag && parts.size() >= 6) {
                 const auto extra = split(parts[5], ':');
                 if (!extra.empty()) {
-                    const int32_t parsed_end = static_cast<int32_t>(std::lround(std::strtof(extra[0].c_str(), nullptr)));
-                    if (parsed_end > time_ms + 30) {
-                        end_ms = parsed_end;
+                    const float raw_end = std::strtof(extra[0].c_str(), nullptr);
+                    if (std::isfinite(raw_end)) {
+                        const int32_t parsed_end = static_cast<int32_t>(std::lround(raw_end));
+                        if (parsed_end > time_ms + 30) {
+                            end_ms = parsed_end;
+                        }
                     }
                 }
             }
@@ -160,6 +177,26 @@ std::optional<Chart> parse_osu_beatmap(std::string_view content) {
         last_end = std::max(last_end, n.end_ms);
     }
     chart.duration_ms = last_end + 2200;
+
+    // Pick dominant BPM across multi-BPM charts by longest section duration
+    if (!timing_sections.empty()) {
+        std::sort(timing_sections.begin(), timing_sections.end(),
+                  [](const TimingSection& a, const TimingSection& b) { return a.time_ms < b.time_ms; });
+        float best_bpm = timing_sections[0].bpm;
+        float best_span = -1.0f;
+        for (size_t i = 0; i < timing_sections.size(); ++i) {
+            const float next_t = (i + 1 < timing_sections.size())
+                ? timing_sections[i + 1].time_ms
+                : static_cast<float>(last_end);
+            const float span = std::max(0.0f, next_t - timing_sections[i].time_ms);
+            if (span > best_span) {
+                best_span = span;
+                best_bpm = timing_sections[i].bpm;
+            }
+        }
+        chart.bpm = best_bpm;
+    }
+
     return chart;
 }
 

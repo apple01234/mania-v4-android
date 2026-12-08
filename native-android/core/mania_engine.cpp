@@ -11,15 +11,29 @@ constexpr std::array<uint32_t, 6> kScoreWeights = {320, 300, 200, 100, 50, 0};
 constexpr std::array<float, 6> kHpDelta = {2.2f, 1.6f, 0.6f, -1.8f, -4.5f, -8.5f};
 } // namespace
 
-ManiaEngine::ManiaEngine(Chart chart, bool no_fail, bool auto_play)
+ManiaEngine::ManiaEngine(Chart chart, bool no_fail, bool auto_play, bool mirror)
     : chart_(std::move(chart)),
       windows_(compute_windows(chart_.od)),
       no_fail_(no_fail),
-      auto_play_(auto_play) {
+      auto_play_(auto_play),
+      mirror_(mirror) {
     uint32_t expected = 0;
     for (auto& n : chart_.notes) {
         n.state = NoteState::Pending;
+        if (mirror_) {
+            n.lane = static_cast<uint8_t>(3u - (n.lane & 3u));
+        }
+        if (n.end_ms < n.time_ms) {
+            n.end_ms = n.time_ms;
+            n.is_hold = false;
+        }
         expected += n.is_hold ? 2u : 1u;
+    }
+    if (mirror_) {
+        std::sort(chart_.notes.begin(), chart_.notes.end(), [](const Note& a, const Note& b) {
+            if (a.time_ms != b.time_ms) return a.time_ms < b.time_ms;
+            return a.lane < b.lane;
+        });
     }
     total_expected_judgments_ = std::max(1u, expected);
 }
@@ -48,6 +62,7 @@ Judgment ManiaEngine::classify_delta(float abs_delta_ms, const HitWindows& w) no
 bool ManiaEngine::press_lane(uint8_t lane, float song_time_ms) noexcept {
     if (lane >= 4 || stats_.finished || stats_.failed) return false;
     lanes_[lane].pressed = true;
+    lanes_[lane].press_anim = 1.0f;
     if (auto_play_) return false;
 
     Note* target = nullptr;
@@ -81,6 +96,18 @@ bool ManiaEngine::press_lane(uint8_t lane, float song_time_ms) noexcept {
     return true;
 }
 
+uint8_t ManiaEngine::press_lanes_mask(uint8_t lane_mask, float song_time_ms) noexcept {
+    uint8_t hits = 0;
+    for (uint8_t lane = 0; lane < 4; ++lane) {
+        if ((lane_mask & (1u << lane)) != 0u) {
+            if (press_lane(lane, song_time_ms)) {
+                hits |= static_cast<uint8_t>(1u << lane);
+            }
+        }
+    }
+    return hits;
+}
+
 bool ManiaEngine::release_lane(uint8_t lane, float song_time_ms) noexcept {
     if (lane >= 4) return false;
     lanes_[lane].pressed = false;
@@ -100,9 +127,26 @@ bool ManiaEngine::release_lane(uint8_t lane, float song_time_ms) noexcept {
     return false;
 }
 
+uint8_t ManiaEngine::release_lanes_mask(uint8_t lane_mask, float song_time_ms) noexcept {
+    uint8_t released = 0;
+    for (uint8_t lane = 0; lane < 4; ++lane) {
+        if ((lane_mask & (1u << lane)) != 0u) {
+            if (release_lane(lane, song_time_ms)) {
+                released |= static_cast<uint8_t>(1u << lane);
+            }
+        }
+    }
+    return released;
+}
+
 void ManiaEngine::update(float song_time_ms, float dt_sec) noexcept {
     for (auto& l : lanes_) {
-        l.flash_alpha = std::max(0.0f, l.flash_alpha - dt_sec * 5.2f);
+        l.flash_alpha = std::max(0.0f, l.flash_alpha - dt_sec * 5.8f);
+        if (l.pressed) {
+            l.press_anim = std::min(1.0f, l.press_anim + dt_sec * 18.0f);
+        } else {
+            l.press_anim = std::max(0.0f, l.press_anim - dt_sec * 14.0f);
+        }
         if (auto_play_) {
             l.pressed = false;
         }
@@ -123,11 +167,13 @@ void ManiaEngine::update(float song_time_ms, float dt_sec) noexcept {
         if (auto_play_) {
             if (note.state == NoteState::Pending && song_time_ms >= static_cast<float>(note.time_ms)) {
                 lanes_[note.lane].pressed = true;
+                lanes_[note.lane].press_anim = 1.0f;
                 note.state = note.is_hold ? NoteState::Holding : NoteState::Completed;
                 record_judgment(Judgment::MAX, 0.0f, song_time_ms, note.lane, false);
             } else if (note.state == NoteState::Holding) {
                 lanes_[note.lane].pressed = true;
-                lanes_[note.lane].flash_alpha = std::max(lanes_[note.lane].flash_alpha, 0.72f);
+                lanes_[note.lane].press_anim = 1.0f;
+                lanes_[note.lane].flash_alpha = std::max(lanes_[note.lane].flash_alpha, 0.65f);
                 if (song_time_ms >= static_cast<float>(note.end_ms)) {
                     note.state = NoteState::Completed;
                     lanes_[note.lane].pressed = false;
@@ -146,7 +192,7 @@ void ManiaEngine::update(float song_time_ms, float dt_sec) noexcept {
                 }
             }
         } else if (note.state == NoteState::Holding) {
-            lanes_[note.lane].flash_alpha = std::max(lanes_[note.lane].flash_alpha, 0.62f);
+            lanes_[note.lane].flash_alpha = std::max(lanes_[note.lane].flash_alpha, 0.52f);
             if (song_time_ms - static_cast<float>(note.end_ms) > windows_.miss_ms * 1.5f) {
                 note.state = NoteState::Completed;
                 record_judgment(Judgment::W100, windows_.w100_ms, song_time_ms, note.lane, true);
@@ -188,7 +234,7 @@ void ManiaEngine::record_judgment(
     lanes_[lane].last_judgment = j;
 
     stats_.hp = std::clamp(stats_.hp + kHpDelta[idx], 0.0f, 100.0f);
-    if (stats_.hp <= 0.0f && !no_fail_) {
+    if (stats_.hp <= 0.0f && !no_fail_ && !auto_play_) {
         stats_.failed = true;
     }
 
@@ -198,6 +244,16 @@ void ManiaEngine::record_judgment(
     stats_.last_delta_ms = delta_ms;
 
     if (j != Judgment::MISS) {
+        stats_.total_offset_ms += static_cast<double>(delta_ms);
+        stats_.offset_sample_count++;
+        stats_.mean_offset_ms = static_cast<float>(
+            stats_.total_offset_ms / static_cast<double>(stats_.offset_sample_count));
+
+        if (j != Judgment::MAX) {
+            if (delta_ms < 0.0f) stats_.early_count++;
+            else if (delta_ms > 0.0f) stats_.late_count++;
+        }
+
         stats_.hit_errors[stats_.hit_error_cursor] =
             HitErrorSample{delta_ms, j, static_cast<int32_t>(song_time_ms)};
         stats_.hit_error_cursor = (stats_.hit_error_cursor + 1) % EngineStats::kMaxHitErrors;
@@ -235,9 +291,8 @@ Chart ManiaEngine::create_builtin_chart(uint8_t track_index) {
     const float lead_in = 1800.0f;
 
     if (track_index == 1) {
-        // Track 1: Midnight Starfall (Hard 4K, 164 BPM, jumpstreams + chords + LN)
-        c.title = "Midnight Starfall";
-        c.artist = "Kurogane feat. Lumina";
+        c.title = "Jumpstream Drill";
+        c.artist = "4K Practice Pack";
         c.version = "Hard 4K";
         c.bpm = 164.0f;
         c.od = 8.0f;
@@ -255,7 +310,6 @@ Chart ManiaEngine::create_builtin_chart(uint8_t track_index) {
                 const int32_t end_t = make_hold ? t + static_cast<int32_t>(beat_ms * 1.0f) : t;
                 c.notes.push_back(Note{id++, lane, t, end_t, make_hold, NoteState::Pending});
 
-                // Add rhythmic 2-key jump chord on strong beats
                 if (step == 4 || (step == 0 && bar >= 8)) {
                     const uint8_t pair_lane = static_cast<uint8_t>((lane + 2) % 4);
                     c.notes.push_back(Note{id++, pair_lane, t, t, false, NoteState::Pending});
@@ -263,9 +317,8 @@ Chart ManiaEngine::create_builtin_chart(uint8_t track_index) {
             }
         }
     } else if (track_index == 2) {
-        // Track 2: OVERDRIVE // 200 (Insane 4K, 196 BPM, dense 16th streams & bursts)
-        c.title = "OVERDRIVE // 200";
-        c.artist = "Aether Core";
+        c.title = "Chordjack Study";
+        c.artist = "4K Practice Pack";
         c.version = "Insane 4K";
         c.bpm = 196.0f;
         c.od = 8.5f;
@@ -292,9 +345,8 @@ Chart ManiaEngine::create_builtin_chart(uint8_t track_index) {
             }
         }
     } else {
-        // Track 0: Neon Pulse 4K (Normal 4K, 136 BPM)
-        c.title = "Neon Pulse 4K";
-        c.artist = "V4 Synthworks";
+        c.title = "4K Warmup";
+        c.artist = "4K Practice Pack";
         c.version = "Normal 4K";
         c.bpm = 136.0f;
         c.od = 7.5f;

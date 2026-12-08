@@ -1,8 +1,8 @@
 export type JudgmentKind = "MAX" | "300" | "200" | "100" | "50" | "MISS";
 
-export type LaneColorTheme = "subculture" | "classic" | "arcade";
+export type LaneColorTheme = "mono" | "blue" | "amber" | "mint";
 
-export type NoteShape = "bar" | "circle";
+export type NoteShape = "circle" | "flat_circle" | "bar";
 
 export interface ManiaNote {
   id: number;
@@ -41,16 +41,22 @@ export interface ManiaChart {
 }
 
 export interface PlaySettings {
-  scrollSpeed: number; // 12..36 (higher = faster notes)
-  audioOffsetMs: number; // -150..+150
+  scrollSpeed: number; // 12..40
+  audioOffsetMs: number; // -300..+300
   upscroll: boolean;
-  hitPositionPct: number; // 78..90 (% from top in downscroll)
+  hitPositionPct: number; // 70..90 (% from top in downscroll)
+  judgePositionPct: number; // 12..45 (% from top; default 15% near very top)
+  noteScalePct: number; // 80..115
   hitsoundEnabled: boolean;
   bgmVolume: number; // 0..1
-  hitsoundVolume: number; // 0..1
+  hitsoundVolume: number; // 0..1 (default 0)
   laneTheme: LaneColorTheme;
   noteShape: NoteShape;
   showHitError: boolean;
+  mirrorMode: boolean;
+  effectsEnabled: boolean;
+  slideInput: boolean;
+  autoLatencyComp: boolean;
   autoPlay: boolean;
   noFail: boolean;
 }
@@ -78,6 +84,8 @@ export interface PlayResult {
   accuracy: number;
   maxCombo: number;
   counts: JudgmentCounts;
+  earlyCount: number;
+  lateCount: number;
   grade: "SS" | "S" | "A" | "B" | "C" | "D";
   fullCombo: boolean;
   failed: boolean;
@@ -97,57 +105,71 @@ export interface BestRecord {
 }
 
 export const DEFAULT_SETTINGS: PlaySettings = {
-  scrollSpeed: 22,
+  scrollSpeed: 24,
   audioOffsetMs: 0,
   upscroll: false,
-  hitPositionPct: 83,
-  hitsoundEnabled: true,
-  bgmVolume: 0.72,
-  hitsoundVolume: 0.65,
-  laneTheme: "subculture",
+  hitPositionPct: 84,
+  judgePositionPct: 15,
+  noteScalePct: 96,
+  hitsoundEnabled: false,
+  bgmVolume: 0.8,
+  hitsoundVolume: 0,
+  laneTheme: "mono",
   noteShape: "circle",
   showHitError: true,
+  mirrorMode: false,
+  effectsEnabled: true,
+  slideInput: false,
+  autoLatencyComp: false,
   autoPlay: false,
   noFail: true,
 };
 
-export const LANE_THEMES: Record<
-  LaneColorTheme,
-  {
-    label: string;
-    outer: string;
-    outerGlow: string;
-    inner: string;
-    innerGlow: string;
-    holdOuter: string;
-    holdInner: string;
-  }
-> = {
-  subculture: {
-    label: "네온 로즈",
-    outer: "#38BDF8",
-    outerGlow: "rgba(56, 189, 248, 0.55)",
-    inner: "#FB7185",
-    innerGlow: "rgba(251, 113, 133, 0.55)",
-    holdOuter: "rgba(56, 189, 248, 0.35)",
-    holdInner: "rgba(251, 113, 133, 0.35)",
+export interface ThemeSpec {
+  label: string;
+  outer: string;
+  outerRgb: readonly [number, number, number];
+  inner: string;
+  innerRgb: readonly [number, number, number];
+  holdOuter: string;
+  holdInner: string;
+}
+
+export const LANE_THEMES: Record<LaneColorTheme, ThemeSpec> = {
+  mono: {
+    label: "모노 크롬",
+    outer: "#F4F5F7",
+    outerRgb: [244, 245, 247],
+    inner: "#22D3EE",
+    innerRgb: [34, 211, 238],
+    holdOuter: "rgba(244, 245, 247, 0.26)",
+    holdInner: "rgba(34, 211, 238, 0.28)",
   },
-  classic: {
-    label: "클래식 4K",
-    outer: "#F8FAFC",
-    outerGlow: "rgba(248, 250, 252, 0.45)",
-    inner: "#38BDF8",
-    innerGlow: "rgba(56, 189, 248, 0.55)",
-    holdOuter: "rgba(226, 232, 240, 0.32)",
-    holdInner: "rgba(56, 189, 248, 0.36)",
+  blue: {
+    label: "스튜디오 블루",
+    outer: "#F1F5F9",
+    outerRgb: [241, 245, 249],
+    inner: "#3B82F6",
+    innerRgb: [59, 130, 246],
+    holdOuter: "rgba(241, 245, 249, 0.26)",
+    holdInner: "rgba(59, 130, 246, 0.30)",
   },
-  arcade: {
-    label: "아케이드 골드",
-    outer: "#FBBF24",
-    outerGlow: "rgba(251, 191, 36, 0.55)",
-    inner: "#A78BFA",
-    innerGlow: "rgba(167, 139, 250, 0.55)",
-    holdOuter: "rgba(251, 191, 36, 0.34)",
-    holdInner: "rgba(167, 139, 250, 0.35)",
+  amber: {
+    label: "다크 앰버",
+    outer: "#E5E7EB",
+    outerRgb: [229, 231, 235],
+    inner: "#F59E0B",
+    innerRgb: [245, 158, 11],
+    holdOuter: "rgba(229, 231, 235, 0.25)",
+    holdInner: "rgba(245, 158, 11, 0.28)",
+  },
+  mint: {
+    label: "파스텔 민트",
+    outer: "#F1F5F9",
+    outerRgb: [241, 245, 249],
+    inner: "#34D399",
+    innerRgb: [52, 211, 153],
+    holdOuter: "rgba(241, 245, 249, 0.25)",
+    holdInner: "rgba(52, 211, 153, 0.28)",
   },
 };

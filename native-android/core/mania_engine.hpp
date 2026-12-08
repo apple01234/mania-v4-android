@@ -64,11 +64,12 @@ struct HitErrorSample {
 struct LaneState {
     bool pressed = false;
     float flash_alpha = 0.0f;
+    float press_anim = 0.0f; // 0..1 smooth receptor compression
     Judgment last_judgment = Judgment::MAX;
 };
 
 struct EngineStats {
-    static constexpr size_t kMaxHitErrors = 28;
+    static constexpr size_t kMaxHitErrors = 32;
 
     std::array<uint32_t, 6> counts{}; // indexed by Judgment
     uint32_t combo = 0;
@@ -83,16 +84,37 @@ struct EngineStats {
     bool finished = false;
     bool failed = false;
 
+    // Full-song cumulative timing statistics (not truncated to ring buffer)
+    double total_offset_ms = 0.0;
+    uint32_t offset_sample_count = 0;
+    float mean_offset_ms = 0.0f;
+    uint32_t early_count = 0;
+    uint32_t late_count = 0;
+
     std::array<HitErrorSample, kMaxHitErrors> hit_errors{};
     size_t hit_error_count = 0;
     size_t hit_error_cursor = 0;
+
+    const char* grade() const noexcept {
+        if (failed) return "F";
+        if (accuracy >= 99.999f && counts[static_cast<size_t>(Judgment::MISS)] == 0) return "SS";
+        if (accuracy >= 95.0f && counts[static_cast<size_t>(Judgment::MISS)] == 0) return "S";
+        if (accuracy >= 90.0f) return "A";
+        if (accuracy >= 80.0f) return "B";
+        if (accuracy >= 70.0f) return "C";
+        return "D";
+    }
+
+    bool is_full_combo() const noexcept {
+        return !failed && counts[static_cast<size_t>(Judgment::MISS)] == 0 && max_combo > 0;
+    }
 };
 
 using HitCallback = std::function<void(uint8_t lane, Judgment judgment, bool is_release)>;
 
 class ManiaEngine {
 public:
-    explicit ManiaEngine(Chart chart, bool no_fail = true, bool auto_play = false);
+    explicit ManiaEngine(Chart chart, bool no_fail = true, bool auto_play = false, bool mirror = false);
 
     static HitWindows compute_windows(float od) noexcept;
     static Judgment classify_delta(float abs_delta_ms, const HitWindows& w) noexcept;
@@ -101,12 +123,18 @@ public:
 
     void set_hit_callback(HitCallback cb) { on_hit_ = std::move(cb); }
     void set_auto_play(bool enabled) noexcept { auto_play_ = enabled; }
+    void set_no_fail(bool enabled) noexcept { no_fail_ = enabled; }
     bool is_auto_play() const noexcept { return auto_play_; }
+    bool is_mirror() const noexcept { return mirror_; }
 
     // Returns true if a playable note was hit (trigger hitsound)
     bool press_lane(uint8_t lane, float song_time_ms) noexcept;
+    // Atomic simultaneous multi-lane chord press (bit 0..3 = lanes 0..3)
+    uint8_t press_lanes_mask(uint8_t lane_mask, float song_time_ms) noexcept;
     // Returns true if an LN tail was released cleanly
     bool release_lane(uint8_t lane, float song_time_ms) noexcept;
+    // Atomic simultaneous multi-lane release
+    uint8_t release_lanes_mask(uint8_t lane_mask, float song_time_ms) noexcept;
     void update(float song_time_ms, float dt_sec) noexcept;
 
     const Chart& chart() const noexcept { return chart_; }
@@ -128,6 +156,7 @@ private:
     size_t first_active_idx_ = 0;
     bool no_fail_ = true;
     bool auto_play_ = false;
+    bool mirror_ = false;
     HitCallback on_hit_;
 };
 

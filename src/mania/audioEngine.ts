@@ -4,11 +4,14 @@ function midiToFreq(midi: number): number {
   return 440 * Math.pow(2, (midi - 69) / 12);
 }
 
+const MAX_DECODED_CACHE = 6;
+
 /**
- * Ultra-low-latency Web Audio Engine:
- * - Pre-rendered PCM hitsound AudioBuffers (sub-1ms trigger, zero oscillator GC)
+ * Low-latency Web Audio Engine:
+ * - Pre-rendered PCM hitsound AudioBuffers (default OFF / 0%)
  * - AudioContext outputLatency-aware song clock with event timestamp interpolation
- * - Rich stereo subculture synthwave/trance procedural BGM for built-in tracks
+ * - Built-in 120 BPM Audio Sync Calibration Metronome
+ * - LRU decoded buffer cache (max 6 songs)
  */
 export class ManiaAudioEngine {
   private ctx: AudioContext | null = null;
@@ -17,10 +20,10 @@ export class ManiaAudioEngine {
   private activeBufferSource: AudioBufferSourceNode | null = null;
   private decodedCache = new Map<string, AudioBuffer>();
 
-  // Pre-rendered crisp hitsound buffers for instant zero-allocation playback
   private hitBufOuter: AudioBuffer | null = null;
   private hitBufInner: AudioBuffer | null = null;
   private hitBufRelease: AudioBuffer | null = null;
+  private metroBuf: AudioBuffer | null = null;
 
   private startCtxTime = 0;
   private pausedSongMs = 0;
@@ -32,9 +35,11 @@ export class ManiaAudioEngine {
   private nextSynthStep = 0;
   private currentChart: ManiaChart | null = null;
 
-  // Clock calibration snapshot to convert DOM event.timeStamp -> exact songTimeMs
-  private clockRefPerfMs = 0;
-  private clockRefSongMs = 0;
+  // Calibration metronome state (120 BPM = 500ms interval)
+  private calSchedulerId: number | null = null;
+  private calStartCtxTime = 0;
+  private calNextBeat = 0;
+  private isCalibrating = false;
 
   public ensureContext(): AudioContext {
     if (!this.ctx) {
@@ -44,8 +49,8 @@ export class ManiaAudioEngine {
       this.ctx = new AudioCtx({ latencyHint: "interactive" });
       this.bgmGain = this.ctx.createGain();
       this.sfxGain = this.ctx.createGain();
-      this.bgmGain.gain.value = 0.72;
-      this.sfxGain.gain.value = 0.68;
+      this.bgmGain.gain.value = 0.8;
+      this.sfxGain.gain.value = 0; // Default OFF (0%)
       this.bgmGain.connect(this.ctx.destination);
       this.sfxGain.connect(this.ctx.destination);
       this.buildHitsoundBuffers(this.ctx);
@@ -65,26 +70,38 @@ export class ManiaAudioEngine {
       let phase = 0;
       for (let i = 0; i < len; i++) {
         const t = i / sr;
-        const env = Math.exp(-t * 58);
-        const clickEnv = Math.exp(-t * 280);
-        const instFreq = freqHz * (0.35 + 0.65 * Math.exp(-t * 48));
+        const env = Math.exp(-t * 62);
+        const clickEnv = Math.exp(-t * 300);
+        const instFreq = freqHz * (0.38 + 0.62 * Math.exp(-t * 50));
         phase += (2 * Math.PI * instFreq) / sr;
-        const tonal = Math.sin(phase) * 0.68 + Math.sin(phase * 2.02) * 0.22;
+        const tonal = Math.sin(phase) * 0.65 + Math.sin(phase * 2.0) * 0.2;
         const noise = (Math.random() * 2 - 1) * noiseAmt * clickEnv;
-        data[i] = Math.max(-1, Math.min(1, (tonal * env + noise) * 0.75));
+        data[i] = Math.max(-1, Math.min(1, (tonal * env + noise) * 0.72));
       }
       return buf;
     };
 
-    // Crisp osu!mania arcade soft-clap/tick differentiation between outer (1,4) & inner (2,3) lanes
-    this.hitBufOuter = makeCrispHit(1040, 0.055, 0.42);
-    this.hitBufInner = makeCrispHit(1240, 0.055, 0.46);
-    this.hitBufRelease = makeCrispHit(840, 0.042, 0.12);
+    this.hitBufOuter = makeCrispHit(980, 0.048, 0.36);
+    this.hitBufInner = makeCrispHit(1180, 0.048, 0.4);
+    this.hitBufRelease = makeCrispHit(780, 0.036, 0.1);
+    this.metroBuf = makeCrispHit(1480, 0.042, 0.22);
   }
 
   public setVolumes(bgm: number, sfx: number): void {
     if (this.bgmGain) this.bgmGain.gain.value = Math.max(0, Math.min(1, bgm));
     if (this.sfxGain) this.sfxGain.gain.value = Math.max(0, Math.min(1, sfx));
+  }
+
+  private putDecodedCache(url: string, buffer: AudioBuffer): void {
+    if (this.decodedCache.has(url)) {
+      this.decodedCache.delete(url);
+    }
+    this.decodedCache.set(url, buffer);
+    while (this.decodedCache.size > MAX_DECODED_CACHE) {
+      const oldest = this.decodedCache.keys().next().value;
+      if (oldest) this.decodedCache.delete(oldest);
+      else break;
+    }
   }
 
   public async startChart(chart: ManiaChart, bgmVolume: number, sfxVolume: number): Promise<void> {
@@ -107,7 +124,7 @@ export class ManiaAudioEngine {
           if (this.disposed || token !== this.playToken) return;
           buffer = await ctx.decodeAudioData(arr);
           if (this.disposed || token !== this.playToken) return;
-          this.decodedCache.set(chart.audioUrl, buffer);
+          this.putDecodedCache(chart.audioUrl, buffer);
         }
         if (this.disposed || token !== this.playToken) return;
         const src = ctx.createBufferSource();
@@ -117,11 +134,9 @@ export class ManiaAudioEngine {
         src.start(this.startCtxTime, 0);
         this.activeBufferSource = src;
         this.isPlaying = true;
-        this.syncClockAnchor();
         return;
       } catch {
         if (this.disposed || token !== this.playToken) return;
-        // Fallback to procedural synth
       }
     }
 
@@ -129,37 +144,80 @@ export class ManiaAudioEngine {
     this.startCtxTime = ctx.currentTime + 0.06;
     this.isPlaying = true;
     this.nextSynthStep = 0;
-    this.syncClockAnchor();
     this.startSynthScheduler();
   }
 
-  public syncClockAnchor(): void {
-    if (!this.ctx || !this.isPlaying || this.isPaused) return;
-    this.clockRefPerfMs = performance.now();
-    this.clockRefSongMs = (this.ctx.currentTime - this.startCtxTime) * 1000;
+  public startCalibration(): void {
+    this.stop();
+    const ctx = this.ensureContext();
+    this.isCalibrating = true;
+    this.calStartCtxTime = ctx.currentTime + 0.1;
+    this.calNextBeat = 0;
+
+    const tick = () => {
+      if (!this.ctx || !this.bgmGain || !this.isCalibrating || !this.metroBuf) return;
+      const horizon = this.ctx.currentTime + 0.18;
+      while (true) {
+        const beatTime = this.calStartCtxTime + this.calNextBeat * 0.5;
+        if (beatTime > horizon) break;
+        if (beatTime >= this.ctx.currentTime - 0.02) {
+          const src = this.ctx.createBufferSource();
+          src.buffer = this.metroBuf;
+          src.connect(this.bgmGain);
+          src.start(beatTime);
+        }
+        this.calNextBeat++;
+      }
+    };
+
+    tick();
+    this.calSchedulerId = window.setInterval(tick, 25);
+  }
+
+  public stopCalibration(): void {
+    this.isCalibrating = false;
+    if (this.calSchedulerId !== null) {
+      window.clearInterval(this.calSchedulerId);
+      this.calSchedulerId = null;
+    }
+  }
+
+  /** Returns beat phase [0..1) during calibration for visual pulse */
+  public getCalibrationPhase(): number {
+    if (!this.ctx || !this.isCalibrating) return 0;
+    const elapsedMs = (this.ctx.currentTime - this.calStartCtxTime) * 1000;
+    if (elapsedMs < 0) return 0;
+    return (elapsedMs % 500) / 500;
+  }
+
+  /** Returns tap error in ms relative to nearest 500ms beat (+ late, - early) */
+  public measureCalibrationTapMs(eventTimeStamp: number): number | null {
+    if (!this.ctx || !this.isCalibrating) return null;
+    let elapsedMs = (this.ctx.currentTime - this.calStartCtxTime) * 1000;
+    if (Number.isFinite(eventTimeStamp) && eventTimeStamp > 0) {
+      const age = performance.now() - eventTimeStamp;
+      if (age >= 0 && age <= 45) {
+        elapsedMs -= age;
+      }
+    }
+    const nearest = Math.round(elapsedMs / 500) * 500;
+    const delta = elapsedMs - nearest;
+    if (Math.abs(delta) > 220) return null;
+    return delta;
   }
 
   public getSongTimeMs(): number {
     if (!this.ctx) return 0;
     if (this.isPaused) return this.pausedSongMs;
     if (!this.isPlaying) return 0;
-    const ms = (this.ctx.currentTime - this.startCtxTime) * 1000;
-    this.clockRefPerfMs = performance.now();
-    this.clockRefSongMs = ms;
-    return ms;
+    return (this.ctx.currentTime - this.startCtxTime) * 1000;
   }
 
-  /**
-   * Sub-millisecond event-timestamped song time:
-   * Uses DOM InputEvent.timeStamp relative to performance.now() so fast inputs
-   * are judged at the exact moment hardware detected them, not the next rAF tick.
-   */
   public getSongTimeAtEventMs(eventTimeStamp: number): number {
     const nowSong = this.getSongTimeMs();
     const nowPerf = performance.now();
     if (!Number.isFinite(eventTimeStamp) || eventTimeStamp <= 0) return nowSong;
     const ageMs = nowPerf - eventTimeStamp;
-    // Only trust reasonable deltas (0..45ms) in case a browser uses epoch timestamps
     if (ageMs >= 0 && ageMs <= 45) {
       return nowSong - ageMs;
     }
@@ -190,10 +248,12 @@ export class ManiaAudioEngine {
 
   public resume(): void {
     if (!this.isPlaying || !this.isPaused || !this.ctx || !this.currentChart) return;
+    if (this.ctx.state === "suspended") {
+      this.ctx.resume().catch(() => {});
+    }
     const offsetSec = Math.max(0, this.pausedSongMs / 1000);
     this.startCtxTime = this.ctx.currentTime - offsetSec;
     this.isPaused = false;
-    this.syncClockAnchor();
 
     if (this.currentChart.audioUrl) {
       const buf = this.decodedCache.get(this.currentChart.audioUrl);
@@ -218,6 +278,7 @@ export class ManiaAudioEngine {
     this.isPlaying = false;
     this.isPaused = false;
     this.stopSynthScheduler();
+    this.stopCalibration();
     if (this.activeBufferSource) {
       try {
         this.activeBufferSource.stop();
@@ -301,7 +362,6 @@ export class ManiaAudioEngine {
     const inBar = step % 16;
     const bar = Math.floor(step / 16);
 
-    // 1. Sub-punch 4-on-the-floor Kick
     if (inBar % 4 === 0 || (seed === 3 && inBar === 14)) {
       const osc = this.ctx.createOscillator();
       const g = this.ctx.createGain();
@@ -316,7 +376,6 @@ export class ManiaAudioEngine {
       osc.stop(time + 0.16);
     }
 
-    // 2. Snare / Clap on 2 & 4
     if (inBar === 4 || inBar === 12) {
       const osc = this.ctx.createOscillator();
       const g = this.ctx.createGain();
@@ -331,7 +390,6 @@ export class ManiaAudioEngine {
       osc.stop(time + 0.1);
     }
 
-    // 3. Crisp Hi-hat
     if (inBar % 2 === 1) {
       const osc = this.ctx.createOscillator();
       const g = this.ctx.createGain();
@@ -345,7 +403,6 @@ export class ManiaAudioEngine {
       osc.stop(time + 0.035);
     }
 
-    // 4. Driving Resonant Synth Bass
     if (inBar % 2 === 0) {
       const chordOffsets = [0, 3, 5, 4];
       const rootIdx = chordOffsets[bar % chordOffsets.length];
@@ -368,7 +425,6 @@ export class ManiaAudioEngine {
       osc.stop(time + stepSec * 1.95);
     }
 
-    // 5. Shimmering Supersaw-style Dual Lead Arpeggio
     const pattern =
       seed === 1
         ? [0, 2, 4, 5, 4, 2, 3, 1]
@@ -395,7 +451,6 @@ export class ManiaAudioEngine {
       }
     }
 
-    // 6. Lush Subculture Chord Pad on bar downbeat
     if (inBar === 0) {
       const chordOffsets = [0, 3, 5, 4];
       const rootIdx = chordOffsets[bar % chordOffsets.length];
